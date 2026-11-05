@@ -3,9 +3,12 @@
 from .attention import MultiHeadAttention
 from .config import TransformerConfig
 from .mappings import (
+    all_to_all,
+    gather_along_first_dim,
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
     reduce_from_tensor_model_parallel_region,
+    reduce_scatter_along_first_dim,
     reduce_scatter_to_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
     scatter_to_tensor_model_parallel_region,
@@ -77,10 +80,12 @@ __all__ = [
     "Transformer",
     "TransformerBlock",
     "TransformerConfig",
+    "all_to_all",
     "apply_rotary_emb",
     "collect_aux_losses_for_logging",
     "destroy_model_parallel",
     "forward_backward_pipelining_without_interleaving",
+    "gather_along_first_dim",
     "gather_from_sequence_parallel_region",
     "gather_from_tensor_model_parallel_region",
     "get_data_parallel_group",
@@ -112,6 +117,7 @@ __all__ = [
     "recv_backward",
     "recv_forward",
     "reduce_from_tensor_model_parallel_region",
+    "reduce_scatter_along_first_dim",
     "reduce_scatter_to_sequence_parallel_region",
     "scatter_to_sequence_parallel_region",
     "scatter_to_tensor_model_parallel_region",
