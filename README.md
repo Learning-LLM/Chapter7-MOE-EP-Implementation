@@ -1,6 +1,426 @@
-# Chapter 6 — MoE that composes with sequence parallelism
+# Chapter 7 — Expert parallelism
+
+Chapter 6 made MoE work with tensor, sequence and pipeline parallelism, but
+every rank still held **every expert** and ran every expert on every token.
+This chapter adds **expert parallelism (EP)**: each MoE layer's experts are
+split across GPUs, and each token is sent with an **all-to-all** to the GPU
+that holds the expert it was routed to. That is what actually reduces expert
+memory and compute per GPU.
+
+The design follows Megatron-LM's `MoEAlltoAllTokenDispatcher`. For a complete
+walk-through of how Megatron does it — who holds which weights, every row that
+moves in the forward and backward pass, the gradient sync, the RNG streams and
+the CUDA-graph constraints — read
+**[Megatron — MoE implementation](Megatron-MOE-Implementation.md)** first.
+This README refers to its sections throughout.
 
 ## Contents
+
+- [The phases](#the-phases)
+- [Phase 1 — Process groups and configuration](#phase-1--process-groups-and-configuration)
+  - [The two rank numberings](#the-two-rank-numberings)
+  - [The eight groups](#the-eight-groups)
+  - [Example A: 8 GPUs, TP = 2, PP = 2 (no expert parallelism)](#example-a-8-gpus-tp--2-pp--2-no-expert-parallelism)
+  - [Example B: the same 8 GPUs with EP = 2](#example-b-the-same-8-gpus-with-ep--2)
+  - [Example C: 8 GPUs, TP = 2, PP = 1, EP = 2](#example-c-8-gpus-tp--2-pp--1-ep--2)
+  - [Summary: what a rank and a group mean](#summary-what-a-rank-and-a-group-mean)
+  - [Checking a layout yourself](#checking-a-layout-yourself)
+- [Phases 2–10](#phase-2--communication-primitives)
+- [Background: chapter 6](#background-chapter-6) — the all-gather dispatcher,
+  grouped GEMM, and the five optimization reports this chapter builds on
+
+---
+
+## The phases
+
+Expert parallelism touches far more than the MoE layer. Once two ranks that
+are data-parallel replicas hold *different* experts, every piece of code that
+assumed "all DP replicas are identical" has to change: the gradient sync, the
+gradient-norm clipping, the startup consistency check and checkpointing. The
+work is split into phases that each end in something testable.
+
+| Phase | What it adds | Status |
+| --- | --- | --- |
+| 1 | Process groups for EP, configuration and CLI flags | ✅ done |
+| 2 | Communication primitives: all-to-all, uneven all-gather / reduce-scatter | will be implemented and updated |
+| 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | will be implemented and updated |
+| 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | will be implemented and updated |
+| 5 | The all-to-all token dispatcher, wired into the MoE layer | will be implemented and updated |
+| 6 | Gradient sync: expert gradients over the expert-data-parallel group | will be implemented and updated |
+| 7 | Global gradient norm and clipping | will be implemented and updated |
+| 8 | Startup verification, checkpointing and logging | will be implemented and updated |
+| 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | will be implemented and updated |
+| 10 | Drop-and-pad (fixed expert capacity) and CUDA graphs | will be implemented and updated |
+
+Three design decisions apply throughout:
+
+* **Router probabilities are applied inside the expert**, before `fc2`, as in
+  Megatron. They travel through the all-to-all with the tokens. Because a bias
+  added after the probability would not be scaled, the all-to-all path's
+  experts have no `fc2` bias (`--moe-expert-fc2-bias` defaults to off there).
+* **Expert initialization does not depend on EP.** Every rank generates the
+  full expert bank exactly as chapter 6 does and keeps its own slice, so a run
+  with EP = 4 starts from bit-identical weights to EP = 1 and their loss curves
+  can be compared directly. (Megatron instead seeds a separate expert RNG
+  stream per EP rank; see [section 9](Megatron-MOE-Implementation.md#9-rng-streams)
+  of the Megatron doc.)
+* **Expert parallelism needs bf16** (or `--no-amp`): fp16's `GradScaler`
+  decides per rank whether to skip a step, and ranks holding different experts
+  could disagree.
+
+---
+
+## Phase 1 — Process groups and configuration
+
+### The two rank numberings
+
+Every rank has five indices: `tp`, `pp`, `dp` (the dense numbering every
+chapter so far has used) and `ep`, `edp` (new). The dense layers number the
+GPUs with TP innermost, then DP, then PP outermost (Megatron's `tp-dp-pp`
+order):
+
+```
+DP   = world / (TP · PP)
+rank = pp · (DP · TP) + dp · TP + tp
+```
+
+**Expert parallelism is carved out of data parallelism.** No GPUs are added
+for it. The expert layers number the *same* GPUs a second way (Megatron's
+`tp-ep-dp-pp` order), which splits the DP index in two:
+
+```
+dp  = edp · EP + ep
+ep  = which slice of the experts this rank holds          (0 … EP − 1)
+edp = which copy of that slice it is (expert data parallel, 0 … EDP − 1),  EDP = DP / EP
+```
+
+So two ranks that are data-parallel replicas for attention (same `tp`, `pp`,
+different `dp`) may hold *different* experts.
+
+### The eight groups
+
+Each group is the set of ranks that agree on some indices and differ in the
+others. This table is the one place their jobs are described; the examples
+below only list who ends up in which group.
+
+| Group | Members agree on | Members differ in | What travels over it | How often | Phase |
+| --- | --- | --- | --- | --- | --- |
+| **TP** | `pp`, `dp` | `tp` | the attention / MLP all-reduces or SP all-gather / reduce-scatter; in MoE layers, the all-gather / reduce-scatter of the tokens that arrived through the all-to-all | every layer, forward and backward | existing (MoE part: 5) |
+| **DP** | `pp`, `tp` | `dp` | the all-reduce of **dense** gradients (attention, norms, router, embedding, LM head), then ÷ DP | once per step | existing (dense only: 6) |
+| **PP** | `dp`, `tp` | `pp` | point-to-point sends of activations forward and their gradients backward | every micro-batch | existing |
+| **MP** (TP × PP) | `dp` | `tp`, `pp` | the dense part of the gradient norm | once per step | 7 |
+| **EP** | `pp`, `tp`, `edp` | `ep` | **the token all-to-all**: each rank sends every token to the rank holding the expert it was routed to, and gets the results back | every MoE layer, forward and backward | 5 |
+| **EDP** | `pp`, `tp`, `ep` | `edp` | the all-reduce of **expert** gradients, then ÷ DP (not ÷ EDP; see [section 7](Megatron-MOE-Implementation.md#7-gradient-sync-after-backward) of the Megatron doc) | once per step | 6 |
+| **TP × EP** | `pp`, `edp` | `tp`, `ep` | the all-gather of per-expert token counts, so every rank knows how many rows to send and receive | every MoE layer, forward | 5 |
+| **TP × EP × PP** | `edp` | `tp`, `ep`, `pp` | the expert part of the gradient norm | once per step | 7 |
+
+The EP all-to-all always connects ranks with the **same `tp`**: they hold the
+same half of the FFN width of different experts, so they are the ones whose
+rows belong together. In every example below rank 0 trades tokens with rank 2,
+never with its TP partner rank 1.
+
+All three examples use 8 GPUs and a 4-layer model in which every layer is MoE
+with 8 experts, E0–E7.
+
+### Example A: 8 GPUs, TP = 2, PP = 2 (no expert parallelism)
+
+`--tensor-model-parallel-size 2 --pipeline-model-parallel-size 2`, so
+`DP = 8 / (2 · 2) = 2` and `rank = pp · 4 + dp · 2 + tp`. Pipeline stage 0
+holds the embedding and layers 0–1; stage 1 holds layers 2–3, the final norm
+and the LM head. The two TP ranks of a stage split every weight matrix in half.
+
+| Rank | pp | dp | tp | Layers | Weight half | Experts (per MoE layer) | Data shard |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 0 | 0 | embedding, L0–L1 | 0 | E0–E7 | 0 |
+| 1 | 0 | 0 | 1 | embedding, L0–L1 | 1 | E0–E7 | 0 |
+| 2 | 0 | 1 | 0 | embedding, L0–L1 | 0 | E0–E7 | 1 |
+| 3 | 0 | 1 | 1 | embedding, L0–L1 | 1 | E0–E7 | 1 |
+| 4 | 1 | 0 | 0 | L2–L3, final norm, LM head | 0 | E0–E7 | 0 |
+| 5 | 1 | 0 | 1 | L2–L3, final norm, LM head | 1 | E0–E7 | 0 |
+| 6 | 1 | 1 | 0 | L2–L3, final norm, LM head | 0 | E0–E7 | 1 |
+| 7 | 1 | 1 | 1 | L2–L3, final norm, LM head | 1 | E0–E7 | 1 |
+
+Ranks 0 and 2 are exact copies (same weights, different data), as are 1 and 3,
+4 and 6, 5 and 7. Stage 1 reads the same data shard as the stage-0 ranks above
+it, because it needs that micro-batch's labels for the loss.
+
+| Group | Members |
+| --- | --- |
+| TP | `[0,1] [2,3] [4,5] [6,7]` |
+| DP | `[0,2] [1,3] [4,6] [5,7]` |
+| PP | `[0,4] [1,5] [2,6] [3,7]` |
+| MP | `[0,1,4,5] [2,3,6,7]` |
+
+```
+                  DP replica 0 (data shard 0)            DP replica 1 (data shard 1)
+                 ┌──────────────────────────┐           ┌──────────────────────────┐
+  stage 0        │   rank 0  ◄─TP─►  rank 1 │ ◄── DP ──►│   rank 2  ◄─TP─►  rank 3 │
+  embed, L0–L1   │     │PP            │PP   │           │     │PP            │PP   │
+  stage 1        │   rank 4  ◄─TP─►  rank 5 │ ◄── DP ──►│   rank 6  ◄─TP─►  rank 7 │
+  L2–L3, head    └──────────────────────────┘           └──────────────────────────┘
+                       one MP group                           one MP group
+```
+
+With EP = 1 the expert groups still exist, but each collapses onto a dense
+one: every EP group is a single rank, EDP equals DP, TP × EP equals TP, and
+TP × EP × PP equals MP. Every rank holds all 8 experts and the DP all-reduce
+covers every gradient, which is exactly chapter 6. That collapse is what lets
+the later phases use one code path for every layout.
+
+### Example B: the same 8 GPUs with EP = 2
+
+Add `--expert-model-parallel-size 2 --moe-token-dispatcher-type alltoall`
+(plus `--sequence-parallel`, which `alltoall` needs when TP > 1). The `pp`,
+`dp` and `tp` columns, the layers, the weight halves, the data shards and the
+TP, DP, PP and MP groups are **all exactly as in example A**. Only the
+expert columns change.
+
+DP = 2 and EP = 2, so `EDP = 1`: `ep = dp` and `edp = 0` on every rank.
+
+| Rank | dp | ep | edp | Experts (per MoE layer) |
+| --- | --- | --- | --- | --- |
+| 0, 1 | 0 | 0 | 0 | **E0–E3** (rank 0 FFN half 0, rank 1 half 1) for L0–L1 |
+| 2, 3 | 1 | 1 | 0 | **E4–E7** for L0–L1 |
+| 4, 5 | 0 | 0 | 0 | **E0–E3** for L2–L3 |
+| 6, 7 | 1 | 1 | 0 | **E4–E7** for L2–L3 |
+
+| Group | Members | In this layout |
+| --- | --- | --- |
+| EP | `[0,2] [1,3] [4,6] [5,7]` | rank 0 sends its tokens routed to E4–E7 to rank 2 and receives rank 2's tokens routed to E0–E3 |
+| EDP | `[0] [1] … [7]` | every expert slice exists exactly once, so there is no expert gradient all-reduce at all, though the gradient is still divided by DP = 2 |
+| TP × EP | `[0,1,2,3] [4,5,6,7]` | one per pipeline stage, each holding all 8 experts of its two layers |
+| TP × EP × PP | `[0,1,2,3,4,5,6,7]` | the whole machine holds exactly one copy of the experts |
+
+```
+                    ep = 0: E0–E3                          ep = 1: E4–E7
+                 ┌──────────────────────────┐           ┌──────────────────────────┐
+  stage 0        │   rank 0  ◄─TP─►  rank 1 │ ◄── EP ──►│   rank 2  ◄─TP─►  rank 3 │
+  embed, L0–L1   │     │PP            │PP   │ all-to-all│     │PP            │PP   │
+  stage 1        │   rank 4  ◄─TP─►  rank 5 │ ◄── EP ──►│   rank 6  ◄─TP─►  rank 7 │
+  L2–L3, head    └──────────────────────────┘           └──────────────────────────┘
+                 data shard 0                            data shard 1
+                 └──── one TP×EP island per stage: ranks 0–3 (stage 0), 4–7 (stage 1) ────┘
+```
+
+**What changes compared with example A:**
+
+1. **The DP replicas stop being identical.** Ranks 0 and 2 still hold the same
+   attention weights, but different experts. Every piece of code that assumed
+   "all DP replicas are copies" now has to tell dense parameters from expert
+   parameters; that is phases 6–8.
+2. **Expert memory per GPU halves.** Each rank holds 4 of the 8 experts per
+   layer and computes only the tokens routed to those 4.
+3. **The data does not change.** Ranks 0 and 2 still read different shards.
+   The all-to-all inside each MoE layer is what moves rank 0's E4–E7 tokens to
+   rank 2 and back.
+4. **Expert gradients already cover all the data.** After backward, rank 0's
+   E0–E3 gradient includes rank 2's tokens too, because they came over in the
+   all-to-all. With no second copy there is nothing to reduce; dividing by
+   DP = 2 makes it the same average the dense gradients get.
+5. **The EP groups equal the DP groups here only because EP = DP.** They do
+   different jobs: EP carries tokens in every MoE layer, DP carries dense
+   gradients once per step. Example C pulls them apart.
+
+### Example C: 8 GPUs, TP = 2, PP = 1, EP = 2
+
+`--tensor-model-parallel-size 2 --expert-model-parallel-size 2
+--moe-token-dispatcher-type alltoall --sequence-parallel`. With no pipeline
+parallelism every rank holds all 4 layers, `DP = 8 / 2 = 4`, `EDP = 4 / 2 = 2`
+and `rank = dp · 2 + tp`. This is the running example of the Megatron doc,
+which follows every row of one forward and backward pass through it in
+[sections 2–7](Megatron-MOE-Implementation.md#2-the-layout-who-holds-what).
+
+| Rank | dp | tp | ep | edp | Experts (per MoE layer) | Data shard |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 0 | 0 | 0 | E0–E3, FFN half 0 | 0 |
+| 1 | 0 | 1 | 0 | 0 | E0–E3, FFN half 1 | 0 |
+| 2 | 1 | 0 | 1 | 0 | E4–E7, FFN half 0 | 1 |
+| 3 | 1 | 1 | 1 | 0 | E4–E7, FFN half 1 | 1 |
+| 4 | 2 | 0 | 0 | 1 | E0–E3, FFN half 0 | 2 |
+| 5 | 2 | 1 | 0 | 1 | E0–E3, FFN half 1 | 2 |
+| 6 | 3 | 0 | 1 | 1 | E4–E7, FFN half 0 | 3 |
+| 7 | 3 | 1 | 1 | 1 | E4–E7, FFN half 1 | 3 |
+
+All 8 ranks hold the attention weights; ranks with the same `tp` hold the same
+half of them. Ranks 0 and 4 hold *identical* experts (same slice, same half),
+which never happened in example B.
+
+| Group | Members | In this layout |
+| --- | --- | --- |
+| TP | `[0,1] [2,3] [4,5] [6,7]` | each pair reads one data shard and splits every weight in half |
+| DP | `[0,2,4,6] [1,3,5,7]` | four copies of the same attention half, averaged over all 4 data shards |
+| PP | `[0] [1] … [7]` | one stage, so no pipeline traffic |
+| MP | `[0,1] [2,3] [4,5] [6,7]` | one dense replica is just a TP pair |
+| EP | `[0,2] [1,3] [4,6] [5,7]` | ranks 0 and 2 pool data shards 0 and 1: rank 0 runs E0–E3 on both shards' tokens, rank 2 runs E4–E7 on them |
+| EDP | `[0,4] [1,5] [2,6] [3,7]` | ranks 0 and 4 hold the same E0–E3 half. Rank 0's gradient covers shards 0–1, rank 4's covers shards 2–3; summing them covers all 4, then ÷ DP = 4 |
+| TP × EP | `[0,1,2,3] [4,5,6,7]` | two **islands**, each a complete copy of all 8 experts. Island A serves shards 0–1, island B serves shards 2–3 |
+| TP × EP × PP | `[0,1,2,3] [4,5,6,7]` | the same islands, since PP = 1. After the EDP sync both islands hold the same expert gradients, so each computes the same expert norm |
+
+```
+             island A (edp = 0): data shards 0–1          island B (edp = 1): data shards 2–3
+           ┌──────────────────────────────────────┐     ┌──────────────────────────────────────┐
+           │  ep = 0: E0–E3        ep = 1: E4–E7  │     │  ep = 0: E0–E3        ep = 1: E4–E7  │
+  tp = 0   │    rank 0  ◄── EP ──►  rank 2        │     │    rank 4  ◄── EP ──►  rank 6        │
+           │      │TP                 │TP         │     │      │TP                 │TP         │
+  tp = 1   │    rank 1  ◄── EP ──►  rank 3        │     │    rank 5  ◄── EP ──►  rank 7        │
+           └──────────────────────────────────────┘     └──────────────────────────────────────┘
+               EDP (expert gradients, once per step):  0↔4   1↔5   2↔6   3↔7
+               DP  (dense gradients, once per step):   {0,2,4,6}   {1,3,5,7}
+```
+
+**What is new compared with example B:**
+
+1. **Each expert slice now has two copies.** Ranks 0 and 4 hold the same E0–E3
+   half, so they need a real gradient all-reduce over EDP. In example B every
+   slice had one copy and EDP was trivial.
+2. **EP, EDP and DP are three different groups.** Rank 0 routes tokens to and
+   from rank 2 (EP), averages expert gradients with rank 4 (EDP), and averages
+   dense gradients with ranks 2, 4 and 6 (DP). It also shares tokens with its
+   TP partner, rank 1, but for a different reason. Under sequence parallelism
+   rank 0 holds the first half of shard 0's sequence and rank 1 the second
+   half. After the all-to-all, each has E0–E3 tokens the other lacks. Both
+   hold half of every E0–E3 expert, so both need all of those tokens: they
+   all-gather them over TP before the experts run, and reduce-scatter the
+   partial outputs afterwards. EP traffic sends each token to the experts it
+   was routed to; TP traffic lets both halves of an expert see the same tokens.
+3. **The islands never talk during forward or backward.** Tokens only move
+   within an island. The two islands meet once per step, in the EDP all-reduce.
+4. **The expert divisor is DP, not EDP.** Rank 0's expert gradient already
+   holds two shards' worth of tokens, and the EDP sum adds the other two, so
+   dividing by EDP = 2 would make expert gradients twice too large. Dividing
+   by DP = 4 matches the dense gradients.
+
+### Summary: what a rank and a group mean
+
+**A rank's indices** say what it holds and what it reads:
+
+| Index | Says which… | Two ranks with the same value… |
+| --- | --- | --- |
+| `tp` | half (1/TP) of every weight matrix the rank holds | hold the same slice of whatever weights they share |
+| `pp` | layers the rank holds | run the same layers |
+| `dp` | data shard the rank reads, and which dense replica it is | read the same micro-batches |
+| `ep` | slice of each MoE layer's experts the rank holds (E/EP experts) | hold the same experts |
+| `edp` | copy of the full expert bank (island) the rank belongs to | are in the same island and pool their tokens with each other |
+
+**Sharing a group** says what two ranks have in common and why they talk:
+
+| Group | Two members of the group… | …so they talk to |
+| --- | --- | --- |
+| TP | see the same tokens and hold different halves of the same weights | finish each other's matmuls, every layer |
+| DP | hold the same dense weights and read different data | average dense gradients, once per step |
+| PP | hold different layers of the same replica and read the same data | hand activations forward and gradients back, every micro-batch |
+| MP | together make up one complete dense model | agree on the dense gradient norm |
+| EP | hold different experts and read different data | send each token to the rank that has its expert, every MoE layer |
+| EDP | hold the same experts and serve different data | average expert gradients, once per step |
+| TP × EP | together make up one complete set of experts (an island) | agree on how many tokens go where, every MoE layer |
+| TP × EP × PP | together make up one complete expert replica of the whole model | agree on the expert gradient norm |
+
+A rule of thumb follows from the tables: **ranks that hold the same weights
+reduce gradients with each other** (DP, EDP), **ranks that hold different
+pieces of the same thing exchange activations or tokens** (TP, PP, EP), and
+**the norm groups (MP, TP × EP × PP) hold one of every distinct piece**, so
+summing over them (with TP-replicated parameters such as LayerNorms counted on
+one TP rank only) counts each parameter exactly once.
+
+### Checking a layout yourself
+
+[`tools/check_parallel_groups.py`](tools/check_parallel_groups.py) builds the
+groups for any layout over `gloo` on CPU (no GPUs needed), prints them, and
+asserts the invariants the MoE code relies on: `dp = edp · EP + ep`; EP and
+EDP groups each hold a single TP index; and every TP×EP group lists its ranks
+EP-first, then TP, which is the order the dispatcher will reshape gathered
+counts in. Example B:
+
+```bash
+torchrun --standalone --nproc-per-node 8 -m tools.check_parallel_groups \
+    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 2 \
+    --expert-model-parallel-size 2
+```
+
+```
+world=8 tp=2 pp=2 dp=2 ep=2 edp=1
+rank  tp  dp  pp  ep edp  tp      dp      pp      mp            ep      edp  tp_ep         tp_ep_pp
+   0   0   0   0   0   0  [0, 1]  [0, 2]  [0, 4]  [0, 1, 4, 5]  [0, 2]  [0]  [0, 1, 2, 3]  [0, 1, 2, 3, 4, 5, 6, 7]
+   1   1   0   0   0   0  [0, 1]  [1, 3]  [1, 5]  [0, 1, 4, 5]  [1, 3]  [1]  [0, 1, 2, 3]  [0, 1, 2, 3, 4, 5, 6, 7]
+   2   0   1   0   1   0  [2, 3]  [0, 2]  [2, 6]  [2, 3, 6, 7]  [0, 2]  [2]  [0, 1, 2, 3]  [0, 1, 2, 3, 4, 5, 6, 7]
+   3   1   1   0   1   0  [2, 3]  [1, 3]  [3, 7]  [2, 3, 6, 7]  [1, 3]  [3]  [0, 1, 2, 3]  [0, 1, 2, 3, 4, 5, 6, 7]
+   4   0   0   1   0   0  [4, 5]  [4, 6]  [0, 4]  [0, 1, 4, 5]  [4, 6]  [4]  [4, 5, 6, 7]  [0, 1, 2, 3, 4, 5, 6, 7]
+   5   1   0   1   0   0  [4, 5]  [5, 7]  [1, 5]  [0, 1, 4, 5]  [5, 7]  [5]  [4, 5, 6, 7]  [0, 1, 2, 3, 4, 5, 6, 7]
+   6   0   1   1   1   0  [6, 7]  [4, 6]  [2, 6]  [2, 3, 6, 7]  [4, 6]  [6]  [4, 5, 6, 7]  [0, 1, 2, 3, 4, 5, 6, 7]
+   7   1   1   1   1   0  [6, 7]  [5, 7]  [3, 7]  [2, 3, 6, 7]  [5, 7]  [7]  [4, 5, 6, 7]  [0, 1, 2, 3, 4, 5, 6, 7]
+
+[ok] every group matches the dense and expert rank formulas
+```
+
+Drop `--expert-model-parallel-size 2` to get example A; use
+`--pipeline-model-parallel-size 1` to get example C.
+
+---
+
+## Phase 2 — Communication primitives
+
+Will be implemented and updated. Scope: an all-to-all autograd function whose
+backward swaps the split sizes, and a first-dimension all-gather and
+reduce-scatter with uneven split sizes, each the other's backward.
+
+## Phase 3 — Experts and RNG
+
+Will be implemented and updated. Scope: each rank builds only its
+`E / EP` local experts; the experts stop issuing their own TP collectives (the
+dispatcher does it); the router probability is multiplied in before `fc2`;
+expert parameters are tagged so the gradient sync can find them; EP-invariant
+initialization.
+
+## Phase 4 — Router under sequence parallelism
+
+Will be implemented and updated. Scope: with the all-to-all dispatcher each TP
+rank routes only its own sequence shard, so the aux-loss token counts are
+summed over TP, the z-loss coefficient is divided by TP, and the router weight's
+gradient is summed over TP like a LayerNorm's.
+
+## Phase 5 — The all-to-all token dispatcher
+
+Will be implemented and updated. Scope: count exchange over TP×EP, permutation,
+all-to-all over EP, all-gather over TP, sort by local expert, and the mirror
+image on the way back; plus a layer-level test comparing EP = N against EP = 1.
+
+## Phase 6 — Gradient sync
+
+Will be implemented and updated. Scope: dense gradients averaged over DP,
+expert gradients summed over EDP and divided by DP, in all six
+`--grad-sync-impl` variants.
+
+## Phase 7 — Global gradient norm and clipping
+
+Will be implemented and updated. Scope: one norm shared by every rank (dense
+part over TP×PP, expert part over TP×EP×PP), so every rank clips by the same
+coefficient.
+
+## Phase 8 — Verification, checkpointing and logging
+
+Will be implemented and updated. Scope: the startup consistency check compares
+expert parameters over EDP instead of DP; checkpoints are written by every
+rank that holds a distinct expert slice.
+
+## Phase 9 — End-to-end runs
+
+Will be implemented and updated. Scope: loss curves for all-gather vs.
+all-to-all at EP = 1, 2, 4, and pipeline + EP.
+
+## Phase 10 — Drop-and-pad and CUDA graphs
+
+Will be implemented and updated. Scope: a fixed per-expert capacity so every
+split size is static, which removes the per-layer host sync and lets the whole
+step be captured as a CUDA graph again.
+
+---
+
+# Background: chapter 6
+
+Everything below is chapter 6, unchanged: the all-gather dispatcher that made
+MoE compose with sequence parallelism, the grouped-GEMM expert bank, and the
+five optimization reports. The all-gather dispatcher remains the default
+(`--moe-token-dispatcher-type allgather`) and is what runs when EP = 1.
 
 - [What changed vs. chapter 5](#what-changed-vs-chapter-5)
 - [Part 1 — The problem: MoE and sequence parallelism disagree](#part-1--the-problem-moe-and-sequence-parallelism-disagree)
@@ -11,9 +431,6 @@
 - [Part 6 — Grouped GEMM: the expert loop becomes two kernels](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)
 - [Part 7 — How to run](#part-7--how-to-run)
 - [Optimizations](#optimizations)
-- [Roadmap for this chapter](#roadmap-for-this-chapter)
-
----
 
 ## Optimizations
 
@@ -657,21 +1074,15 @@ which is the point.
 
 ---
 
-## Roadmap for this chapter
+## Where this led
 
-This chapter (`MOE-GroupedGEMM-SP-EP`) layers three features onto chapter 5's
-MoE. They are being added one at a time:
-
-- **Sequence parallelism (SP)** — ✅ *done*. The all-gather dispatcher in
-  [Parts 1–5](#part-2--the-fix-the-all-gather-dispatcher).
-- **Grouped GEMM** — ✅ *done*. The stacked-weight expert bank in
-  [Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels), behind
-  `--moe-grouped-gemm`.
-- **Expert parallelism (EP)** — shard the experts themselves across GPUs and
-  exchange tokens with an All-to-All. This is the version that actually reduces
-  expert compute per rank (unlike the all-gather dispatcher, which replicates
-  it). Note that EP's capacity-padded dispatch is where the `offs[-1]` masking
-  caveat in Part 6 starts to matter.
+Chapter 6 added sequence parallelism (the all-gather dispatcher, Parts 1–5) and
+grouped GEMM (Part 6). Expert parallelism, the third feature on its roadmap,
+is this chapter: see [the phases](#the-phases) at the top. The `offs[-1]`
+masking caveat in Part 6 comes back in
+[phase 10](#phase-10--drop-and-pad-and-cuda-graphs), where capacity padding
+appears.
 
 Reference implementation: [Megatron-LM](https://github.com/NVIDIA/Megatron-LM)
-(`megatron/core/transformer/moe/{moe_layer,token_dispatcher,experts}.py`).
+(`megatron/core/transformer/moe/{moe_layer,token_dispatcher,experts}.py`),
+explained in [Megatron — MoE implementation](Megatron-MOE-Implementation.md).

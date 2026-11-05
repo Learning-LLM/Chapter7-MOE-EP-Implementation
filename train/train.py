@@ -25,7 +25,7 @@ os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 
 import torch
 
-from model.config import SEGMENT_SUM_BACKENDS, TransformerConfig
+from model.config import MOE_TOKEN_DISPATCHER_TYPES, SEGMENT_SUM_BACKENDS, TransformerConfig
 from model.nvtx import set_nvtx_enabled
 from model.random import model_parallel_manual_seed
 from model.transformer import Transformer
@@ -86,12 +86,38 @@ def parse_args() -> argparse.Namespace:
         help="Shard activations along sequence inside each TP group (requires TP > 1).",
     )
 
-    # --- Mixture of experts (no expert parallelism in this chapter) --------- #
+    # --- Mixture of experts ------------------------------------------------- #
     parser.add_argument(
         "--num-moe-experts",
         type=int,
         default=None,
         help="Number of experts per MoE layer. Omit for a dense (MLP) model.",
+    )
+    parser.add_argument(
+        "--expert-model-parallel-size",
+        type=int,
+        default=1,
+        help="Split each MoE layer's experts across this many data-parallel "
+        "ranks, which exchange tokens with an all-to-all. Must divide both "
+        "--num-moe-experts and the data-parallel size. Needs "
+        "--moe-token-dispatcher-type alltoall.",
+    )
+    parser.add_argument(
+        "--moe-token-dispatcher-type",
+        choices=MOE_TOKEN_DISPATCHER_TYPES,
+        default="allgather",
+        help="'allgather': gather the sequence and run every expert on every "
+        "rank (expert parallelism 1 only). 'alltoall': send each token to the "
+        "rank holding its expert (Megatron's MoEAlltoAllTokenDispatcher); "
+        "with tensor parallelism it needs --sequence-parallel.",
+    )
+    parser.add_argument(
+        "--moe-expert-fc2-bias",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Give each expert's fc2 a bias. Defaults to on for 'allgather' and "
+        "off for 'alltoall', which cannot have one (it applies the router "
+        "probability before fc2).",
     )
     parser.add_argument(
         "--moe-router-topk",
@@ -285,6 +311,13 @@ def _check_cuda_graph_args(args: argparse.Namespace) -> None:
             "tokens_per_expert.tolist()) unless both --moe-grouped-gemm and "
             "--moe-compile-routing are set"
         )
+    if args.moe_token_dispatcher_type == "alltoall" and (
+        args.expert_model_parallel_size > 1 or args.tensor_model_parallel_size > 1
+    ):
+        problems.append(
+            "the dropless all-to-all dispatcher copies its split sizes to the host "
+            "in every MoE layer, which a capture cannot contain"
+        )
     if args.cuda_graph_warmup_steps < 1:
         problems.append("--cuda-graph-warmup-steps must be at least 1")
     if problems:
@@ -336,12 +369,23 @@ def main() -> None:
             f"--pipeline-model-parallel-size ({args.pipeline_model_parallel_size})"
         )
 
+    if args.expert_model_parallel_size > 1:
+        # GradScaler decides on this rank alone whether a step overflowed. Under
+        # EP ranks hold different experts, so they could disagree and skip
+        # different steps, and the shared dense weights would diverge.
+        if not args.no_amp and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+            raise SystemExit(
+                "--expert-model-parallel-size > 1 needs bf16 (or --no-amp): fp16's "
+                "GradScaler skips overflowing steps per rank"
+            )
+
     if args.cuda_graph:
         _check_cuda_graph_args(args)
 
     device = setup(
         tensor_model_parallel_size=args.tensor_model_parallel_size,
         pipeline_model_parallel_size=args.pipeline_model_parallel_size,
+        expert_model_parallel_size=args.expert_model_parallel_size,
         sequence_parallel=args.sequence_parallel,
     )
     try:
@@ -351,6 +395,7 @@ def main() -> None:
                     f"Distributed run: world_size={get_world_size()} "
                     f"tp={args.tensor_model_parallel_size} "
                     f"pp={args.pipeline_model_parallel_size} "
+                    f"ep={args.expert_model_parallel_size} "
                     f"sp={args.sequence_parallel} "
                     f"micro_batches={args.num_microbatches} "
                     f"(rank 0 reporting; local_rank={get_local_rank()}, device={device})",
@@ -389,7 +434,10 @@ def main() -> None:
             tensor_model_parallel_size=args.tensor_model_parallel_size,
             pipeline_model_parallel_size=args.pipeline_model_parallel_size,
             sequence_parallel=args.sequence_parallel,
+            expert_model_parallel_size=args.expert_model_parallel_size,
             num_moe_experts=args.num_moe_experts,
+            moe_token_dispatcher_type=args.moe_token_dispatcher_type,
+            moe_expert_fc2_bias=args.moe_expert_fc2_bias,
             moe_router_topk=args.moe_router_topk,
             moe_ffn_hidden_size=args.moe_ffn_hidden_size,
             moe_router_score_function=args.moe_router_score_function,
@@ -406,6 +454,9 @@ def main() -> None:
                 f"MoE: {args.num_moe_experts} experts, top-{args.moe_router_topk}, "
                 f"every {args.moe_layer_freq} layer(s), "
                 f"aux_loss_coeff={args.moe_aux_loss_coeff}, "
+                f"dispatcher={args.moe_token_dispatcher_type}, "
+                f"ep={args.expert_model_parallel_size} "
+                f"({args.num_moe_experts // args.expert_model_parallel_size} local), "
                 f"experts={'grouped GEMM' if args.moe_grouped_gemm else 'sequential loop'}"
                 + (
                     f", segment_sum={args.moe_segment_sum_backend}"

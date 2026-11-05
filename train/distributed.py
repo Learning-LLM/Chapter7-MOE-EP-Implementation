@@ -39,6 +39,7 @@ def setup(
     *,
     tensor_model_parallel_size: int = 1,
     pipeline_model_parallel_size: int = 1,
+    expert_model_parallel_size: int = 1,
     sequence_parallel: bool = False,
 ) -> torch.device:
     """Initialise distributed training and model-parallel groups."""
@@ -55,11 +56,13 @@ def setup(
         if (
             tensor_model_parallel_size > 1
             or pipeline_model_parallel_size > 1
+            or expert_model_parallel_size > 1
             or sequence_parallel
         ):
             mpu.initialize_model_parallel(
                 tensor_model_parallel_size,
                 pipeline_model_parallel_size,
+                expert_model_parallel_size=expert_model_parallel_size,
                 sequence_parallel=sequence_parallel,
             )
         return device

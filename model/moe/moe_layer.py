@@ -47,6 +47,10 @@ from .token_dispatcher import MoETokenDispatcher
 class MoELayer(nn.Module):
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
+        if config.moe_token_dispatcher_type != "allgather":
+            raise NotImplementedError(
+                f"moe_token_dispatcher_type={config.moe_token_dispatcher_type!r} is not wired up yet"
+            )
         self.config = config
         self.router = TopKRouter(config)
         self.token_dispatcher = MoETokenDispatcher(

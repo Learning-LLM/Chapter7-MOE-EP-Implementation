@@ -16,6 +16,7 @@ from . import parallel_state as mpu
 # __init__ pulls in experts, which imports this module, so reaching the other
 # way would close an import cycle.
 SEGMENT_SUM_BACKENDS = ("torch", "triton_split", "triton_atomic")
+MOE_TOKEN_DISPATCHER_TYPES = ("allgather", "alltoall")
 
 
 def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int) -> int:
@@ -40,10 +41,21 @@ class TransformerConfig:
     tensor_model_parallel_size: int = 1
     pipeline_model_parallel_size: int = 1
     sequence_parallel: bool = False
+    # Experts are split across this many data-parallel ranks (EP is carved out
+    # of DP). Expert tensor parallelism always equals tensor_model_parallel_size.
+    expert_model_parallel_size: int = 1
 
-    # --- Mixture of experts (no expert parallelism in this chapter) --------- #
+    # --- Mixture of experts ------------------------------------------------- #
     # When ``num_moe_experts`` is None the model is dense (the original MLP).
     num_moe_experts: int | None = None
+    # "allgather": every rank gathers the sequence and runs every expert
+    # (chapter 6; EP must be 1). "alltoall": Megatron's MoEAlltoAllTokenDispatcher,
+    # tokens travel to the rank that holds their expert.
+    moe_token_dispatcher_type: str = "allgather"
+    # Whether each expert's fc2 has a bias. None resolves per dispatcher: on for
+    # "allgather", off for "alltoall", which multiplies the router probability
+    # in *before* fc2 (as Megatron does), where a bias would escape the scaling.
+    moe_expert_fc2_bias: bool | None = None
     moe_router_topk: int = 2
     # Hidden size of each expert's FFN. Defaults to ``d_ff`` (set in __post_init__).
     moe_ffn_hidden_size: int | None = None
@@ -130,6 +142,44 @@ class TransformerConfig:
                     f"moe_segment_sum_backend ({self.moe_segment_sum_backend!r}) "
                     f"must be one of {SEGMENT_SUM_BACKENDS}"
                 )
+            self._validate_expert_parallel()
+        elif self.expert_model_parallel_size != 1:
+            raise ValueError("expert_model_parallel_size > 1 needs num_moe_experts")
+
+    def _validate_expert_parallel(self) -> None:
+        ep = self.expert_model_parallel_size
+        dispatcher = self.moe_token_dispatcher_type
+        if ep < 1:
+            raise ValueError("expert_model_parallel_size must be >= 1")
+        if dispatcher not in MOE_TOKEN_DISPATCHER_TYPES:
+            raise ValueError(
+                f"moe_token_dispatcher_type ({dispatcher!r}) must be one of "
+                f"{MOE_TOKEN_DISPATCHER_TYPES}"
+            )
+        if self.num_moe_experts % ep != 0:
+            raise ValueError(
+                f"num_moe_experts ({self.num_moe_experts}) must be divisible by "
+                f"expert_model_parallel_size ({ep})"
+            )
+        if ep > 1 and dispatcher != "alltoall":
+            raise ValueError(
+                "expert_model_parallel_size > 1 needs moe_token_dispatcher_type='alltoall'"
+            )
+        # The all-to-all dispatcher treats every TP rank's tokens as distinct.
+        # Without SP the TP ranks hold the *same* tokens, which would be routed,
+        # computed and summed tp times over. Megatron refuses this too.
+        if dispatcher == "alltoall" and self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
+            raise ValueError(
+                "moe_token_dispatcher_type='alltoall' with tensor_model_parallel_size > 1 "
+                "needs sequence_parallel"
+            )
+        if self.moe_expert_fc2_bias is None:
+            self.moe_expert_fc2_bias = dispatcher == "allgather"
+        elif self.moe_expert_fc2_bias and dispatcher == "alltoall":
+            raise ValueError(
+                "moe_token_dispatcher_type='alltoall' applies the router probability "
+                "before fc2, so it cannot scale an fc2 bias: set moe_expert_fc2_bias=False"
+            )
 
     @property
     def d_head(self) -> int:
