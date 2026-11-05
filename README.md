@@ -41,7 +41,7 @@ work is split into phases that each end in something testable.
 | --- | --- | --- |
 | 1 | Process groups for EP, configuration and CLI flags | ✅ done |
 | 2 | Communication primitives: all-to-all, uneven all-gather / reduce-scatter | ✅ done |
-| 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | will be implemented and updated |
+| 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | ✅ done |
 | 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | will be implemented and updated |
 | 5 | The all-to-all token dispatcher, wired into the MoE layer | will be implemented and updated |
 | 6 | Gradient sync: expert gradients over the expert-data-parallel group | will be implemented and updated |
@@ -464,11 +464,159 @@ The rest are reported as skipped.
 
 ## Phase 3 — Experts and RNG
 
-Will be implemented and updated. Scope: each rank builds only its
-`E / EP` local experts; the experts stop issuing their own TP collectives (the
-dispatcher does it); the router probability is multiplied in before `fc2`;
-expert parameters are tagged so the gradient sync can find them; EP-invariant
-initialization.
+This phase changes the experts in
+[`model/moe/experts.py`](model/moe/experts.py) so the all-to-all dispatcher
+(phase 5) can drive them. The `MoELayer` still refuses
+`--moe-token-dispatcher-type alltoall`, so training runs exactly as before. With
+the default all-gather dispatcher, the model is bit-identical to the phase 2
+commit: same weights, outputs and gradients, for both expert implementations.
+
+| | All-gather dispatcher (chapter 6) | All-to-all dispatcher |
+| --- | --- | --- |
+| Experts on each rank | all `E` | `E / EP`: experts `ep·E/EP … (ep+1)·E/EP − 1` |
+| TP communication | the experts' own: `fc1` all-reduces its input gradient, `fc2` all-reduces its output | none (`explicit_expert_comm`); the dispatcher's all-gather / reduce-scatter over TP does both |
+| Router probability | applied at combine, after the expert | applied inside the expert: `fc2(act(fc1(x)) · p)` |
+| `fc2` bias | yes | no |
+
+### 1. Local experts, initialized as if EP = 1
+
+Megatron initializes the local experts under a separate RNG stream seeded
+`seed + 1024 + 100·ep + tp`, so its expert weights depend on EP. Here every rank
+instead builds all `E` experts in order, exactly as chapter 6 does, and keeps
+its own `E / EP`:
+
+```python
+def _build_local_experts(config, local):
+    kept = []
+    for i in range(config.num_moe_experts):
+        expert = ExpertMLP(config)
+        if i in local:
+            kept.append(expert)
+    return kept
+```
+
+Every rank therefore consumes the RNG streams exactly as an EP = 1 run does.
+That has two consequences. Rank `ep` holds bit-for-bit the experts EP = 1 would
+have in positions `ep·E/EP …`. And every parameter built *after* the experts
+(the next attention block, the next LayerNorm, ...) is unchanged too. Only one
+non-local expert is alive at a time, so the extra memory is one expert, briefly.
+
+**A trap.** The all-to-all experts have no `fc2` bias, but each
+`RowParallelLinear` bias is drawn from the *default* stream, which every later
+replicated parameter also uses. Skipping the draw would shift all of them. So
+`ExpertMLP` always builds the bias and then drops it:
+
+```python
+if not config.moe_expert_fc2_bias:
+    # Drawn above and then dropped: the bias comes from the default
+    # stream, and skipping the draw would shift every parameter built
+    # after it.
+    self.fc2.register_parameter("bias", None)
+```
+
+Megatron's expert stream is still added to the tracker, as
+`expert_parallel_rng()` in [`model/random.py`](model/random.py). It is the right
+stream for any randomness *inside* the experts at run time, for example expert
+dropout, which this code doesn't have. Its draws differ across EP and TP ranks
+and agree across EDP replicas, which hold the same experts.
+
+### 2. No TP communication inside the experts
+
+Chapter 6's experts are TP-sharded like the dense MLP: `fc1` is column-parallel
+and all-reduces its input gradient, `fc2` is row-parallel and all-reduces its
+output. With the all-to-all dispatcher, the TP all-gather before the experts
+and the reduce-scatter after them already do both jobs (phase 2). The
+reduce-scatter in the all-gather's backward sums the input gradients, and the
+reduce-scatter itself sums the outputs. If the experts kept their own
+collectives, both would be counted twice. `ColumnParallelLinear` and
+`RowParallelLinear` gain an `explicit_expert_comm` flag (Megatron's name) that
+skips their collectives, and `GroupedExperts` skips its two bank-wide ones.
+`fc2` then returns a *partial* sum, to which a bias can't be added without
+counting it `tp` times, so a layer with explicit communication refuses to run
+with a bias.
+
+### 3. The probability goes inside the expert
+
+As in Megatron, the experts take `permuted_probs` and scale `fc2`'s input:
+
+```python
+def _apply_probs(h, probs):
+    if probs is None:
+        return h
+    return (h * probs.unsqueeze(-1)).to(h.dtype)
+```
+
+The product is formed in fp32 and cast back, so `fc2` still runs in bf16. This
+is why the probabilities travel through the all-to-all with the tokens. It is
+also why there is no `fc2` bias: `p · fc2(h)` and `fc2(p · h)` are only equal
+without one. Megatron does allow an expert bias when expert TP = 1, adding it
+as `bias · p` after `fc2`. This code keeps the simpler rule.
+
+### 4. Tags
+
+Every expert parameter is tagged `allreduce = False`, Megatron's marker, so the
+gradient sync (phase 6), the gradient norm (phase 7) and the startup checks
+(phase 8) can tell expert parameters from dense ones. Megatron sets it only
+when EP > 1. Here it is set always, which is equivalent because the
+expert-data-parallel group *is* the data-parallel group at EP = 1.
+
+### Checking it yourself
+
+[`tools/check_experts.py`](tools/check_experts.py) builds both versions in one
+process. The reference uses EP = 1 groups and the all-gather experts, with the
+probability applied afterwards, as combine does. Then it rebuilds the groups
+with EP = N and builds the all-to-all experts from the same seed. Each rank
+feeds its local experts the rows routed to them and sums the partial results
+over TP itself, which in a real run is the dispatcher's reduce-scatter. It
+checks:
+
+* **init:** the local experts are bit-identical to the matching slice of the
+  reference, and the default and TP RNG streams end exactly where the
+  reference left them;
+* **forward and backward:** output, input gradient, probability gradient and
+  every parameter gradient match the reference slice, for an uneven routing
+  with empty experts and for one in which an entire EP rank receives no
+  tokens;
+* **tags**, the **expert RNG stream**, and that a wrong-length
+  `tokens_per_expert` is rejected.
+
+It runs the sequential experts in fp32 and the grouped experts in fp32 and bf16
+(the `grouped_mm` kernels). For the fp32 runs it switches off TF32, which NGC
+containers force on: the two paths round in different places, and TF32 turns
+that into ~1e-3 errors.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_experts \
+    --tensor-model-parallel-size 2 --expert-model-parallel-size 2
+```
+
+```
+world=4 tp=2 ep=2 edp=1
+
+rank 0 [ok] sequential float32  init: experts 0-3 equal the EP=1 slice
+rank 0 [ok] sequential float32  init: default and TP RNG streams end where EP=1 left them
+rank 0 [ok] sequential float32  tags: every expert param has allreduce=False
+rank 0 [ok] sequential float32  uneven    rows 0-39: output and all grads match  (max rel err 3.6e-07 in output, tol 1e-05)
+rank 0 [ok] sequential float32  idle-rank rows 0-96: output and all grads match  (max rel err 3.1e-07 in output, tol 1e-05)
+...
+rank 3 [ok] grouped    bfloat16 uneven    rows 39-96: output and all grads match  (max rel err 9.3e-03 in dfc2.weight, tol 3e-02)
+rank 3 [ok] grouped    bfloat16 idle-rank rows 96-96: output and all grads match  (max rel err 0.0e+00 in output, tol 3e-02)
+rank 3 [ok] grouped    bfloat16 rejects tokens_per_expert of the wrong length
+rank 3 [ok] expert RNG: identical across EDP replicas
+rank 3 [ok] expert RNG: different across EP and TP ranks
+
+PASS
+```
+
+It passes for TP2 × EP2, EP4, EP2, TP2 and TP4 on 4 H100s. In fp32 the two paths
+agree to ~3e-7, which is rounding. To confirm the tool can fail, three likely
+bugs were patched in, and each was caught:
+
+* forgetting to apply the probability: the probability gradient is missing;
+* experts that keep their own TP all-reduce: output and input gradient are
+  doubled;
+* building only the local experts: the init and RNG-stream checks fail, and so
+  do the gradients.
 
 ## Phase 4 — Router under sequence parallelism
 

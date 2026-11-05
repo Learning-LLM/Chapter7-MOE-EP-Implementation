@@ -37,6 +37,8 @@ from . import parallel_state as mpu
 
 # Name of the tp-rank-offset stream tracked for parallel regions.
 _MODEL_PARALLEL_RNG_TRACKER_NAME = "model-parallel-rng"
+# Name of the (ep, tp)-offset stream for randomness inside the experts.
+_EXPERT_PARALLEL_RNG_TRACKER_NAME = "expert-parallel-rng"
 
 
 def _get_rng_states() -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -123,16 +125,22 @@ def model_parallel_manual_seed(seed: int) -> None:
       params/dropout match across TP *and* DP).
     * model-parallel stream -> ``seed + 2718 + tp_rank`` (differs across a TP
       group, identical across DP replicas at the same TP rank).
+    * expert-parallel stream -> ``seed + 1024 + 100 * ep_rank + tp_rank``
+      (Megatron's formula; differs across TP and EP, identical across EDP
+      replicas, which hold the same experts).
     """
     tp_rank = mpu.get_tensor_model_parallel_rank()
+    ep_rank = mpu.get_expert_model_parallel_rank()
     default_seed = seed
     tensor_model_parallel_seed = seed + 2718 + tp_rank
+    expert_parallel_seed = seed + 1024 + 100 * ep_rank + tp_rank
 
     _RNG_TRACKER.reset()
     # Set the live/default stream (used for replicated regions).
     torch.manual_seed(default_seed)
     # Track the tp-rank-offset stream (used for parallel regions).
     _RNG_TRACKER.add(_MODEL_PARALLEL_RNG_TRACKER_NAME, tensor_model_parallel_seed)
+    _RNG_TRACKER.add(_EXPERT_PARALLEL_RNG_TRACKER_NAME, expert_parallel_seed)
 
 
 def tensor_model_parallel_rng():
@@ -145,4 +153,18 @@ def tensor_model_parallel_rng():
     """
     if mpu.get_tensor_model_parallel_world_size() > 1 and _RNG_TRACKER.is_initialized():
         return _RNG_TRACKER.fork(_MODEL_PARALLEL_RNG_TRACKER_NAME)
+    return contextlib.nullcontext()
+
+
+def expert_parallel_rng():
+    """Context manager for runtime randomness inside the experts (e.g. dropout).
+
+    Expert weights are *not* initialized under it: every rank builds the full
+    expert bank on the default and model-parallel streams and keeps its slice,
+    so initialization does not depend on EP (see :mod:`model.moe.experts`).
+    Megatron does initialize experts under this stream, so its expert weights
+    change with EP.
+    """
+    if _RNG_TRACKER.is_initialized():
+        return _RNG_TRACKER.fork(_EXPERT_PARALLEL_RNG_TRACKER_NAME)
     return contextlib.nullcontext()

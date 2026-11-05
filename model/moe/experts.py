@@ -18,9 +18,24 @@ row-parallel ``fc2``) — but they differ in how many kernels it takes:
     :func:`torch.nn.functional.grouped_mm`, a batched GEMM that shares weight
     shapes across experts but allows a different (jagged) row count per expert.
 
-Because we do **not** use expert parallelism in this chapter, every rank holds
-all experts; the token dispatcher hands over the already-permuted tokens along
-with the per-expert row counts, which are the group boundaries.
+The token dispatcher hands over the already-permuted tokens along with the
+per-expert row counts, which are the group boundaries.
+
+**Expert parallelism.** Each rank holds only its ``E / EP`` *local* experts,
+``ep · E/EP … (ep+1) · E/EP − 1``. They are initialized EP-invariantly: every
+rank draws all ``E`` experts in order, exactly as with EP = 1, and keeps its
+slice, so EP = N starts from the same weights as EP = 1.
+
+With the all-to-all dispatcher (``moe_token_dispatcher_type="alltoall"``) the
+experts also change in two ways, both as in Megatron:
+
+* **No TP communication of their own** (``explicit_expert_comm``). The
+  dispatcher all-gathers the tokens over TP before the experts and
+  reduce-scatters ``fc2``'s partial sums after them. The reduce-scatter in the
+  all-gather's backward is what sums the TP halves' input gradients.
+* **The router probability is applied inside the expert**, between the
+  activation and ``fc2``, so the experts take ``permuted_probs``. The all-gather
+  dispatcher keeps applying it at combine time.
 """
 
 from __future__ import annotations
@@ -90,37 +105,119 @@ class _SegmentBroadcast(torch.autograd.Function):
         return summed.to(grad_out.dtype), None, None, None
 
 
+def _explicit_expert_comm(config: TransformerConfig) -> bool:
+    return config.moe_token_dispatcher_type == "alltoall"
+
+
+def _apply_probs(h: torch.Tensor, probs: torch.Tensor | None) -> torch.Tensor:
+    """Scale each row of ``fc2``'s input by its router probability.
+
+    The product is formed in fp32 (``probs`` is fp32) and cast back, as
+    Megatron does, so ``fc2`` still runs in the autocast dtype.
+    """
+    if probs is None:
+        return h
+    return (h * probs.unsqueeze(-1)).to(h.dtype)
+
+
 class ExpertMLP(nn.Module):
     """A single expert: a 2-layer MLP sharded across the tensor-parallel group."""
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         ffn = config.moe_ffn_hidden_size
+        explicit = _explicit_expert_comm(config)
         # sequence_parallel=False: experts always operate on a plain (tokens,
         # hidden) block, so fc2 reduces partial sums across TP with a plain
         # all-reduce (sequence parallelism is handled outside the experts).
-        self.fc1 = ColumnParallelLinear(config.d_model, ffn, bias=True, sequence_parallel=False)
-        self.fc2 = RowParallelLinear(
-            ffn, config.d_model, bias=True, input_is_parallel=True, sequence_parallel=False
+        self.fc1 = ColumnParallelLinear(
+            config.d_model, ffn, bias=True, sequence_parallel=False, explicit_expert_comm=explicit
         )
+        self.fc2 = RowParallelLinear(
+            ffn,
+            config.d_model,
+            bias=True,
+            input_is_parallel=True,
+            sequence_parallel=False,
+            explicit_expert_comm=explicit,
+        )
+        if not config.moe_expert_fc2_bias:
+            # Drawn above and then dropped: the bias comes from the default
+            # stream, and skipping the draw would shift every parameter built
+            # after it.
+            self.fc2.register_parameter("bias", None)
         self.act = nn.GELU()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self.act(self.fc1(x)))
+    def forward(self, x: torch.Tensor, probs: torch.Tensor | None = None) -> torch.Tensor:
+        return self.fc2(_apply_probs(self.act(self.fc1(x)), probs))
+
+
+def _local_expert_indices(config: TransformerConfig) -> range:
+    """The global ids of the experts this rank holds."""
+    ep = mpu.get_expert_model_parallel_world_size()
+    if ep != config.expert_model_parallel_size:
+        raise ValueError(
+            f"config.expert_model_parallel_size ({config.expert_model_parallel_size}) "
+            f"does not match the expert-parallel group ({ep})"
+        )
+    num_local = config.num_moe_experts // ep
+    start = mpu.get_expert_model_parallel_rank() * num_local
+    return range(start, start + num_local)
+
+
+def _build_local_experts(config: TransformerConfig, local: range) -> list[ExpertMLP]:
+    """Build all ``E`` experts in order and keep the ones in ``local``.
+
+    Every rank consumes the RNG streams exactly as an EP = 1 run does, so the
+    kept experts and every parameter built afterwards are independent of EP.
+    Only one non-local expert is alive at a time.
+    """
+    kept = []
+    for i in range(config.num_moe_experts):
+        expert = ExpertMLP(config)
+        if i in local:
+            kept.append(expert)
+    return kept
+
+
+def _check_num_groups(tokens_per_expert: torch.Tensor, num_local_experts: int) -> None:
+    if tokens_per_expert.shape != (num_local_experts,):
+        raise ValueError(
+            f"tokens_per_expert has shape {tuple(tokens_per_expert.shape)}, "
+            f"expected ({num_local_experts},): one count per local expert"
+        )
+
+
+def _mark_expert_params(module: nn.Module) -> None:
+    """Tag expert parameters as Megatron does, for the gradient sync to find.
+
+    Their gradients are reduced over the expert-data-parallel group instead
+    of the data-parallel group (phase 6). Megatron tags them only when EP > 1;
+    here they are tagged whenever they are experts, which is equivalent since
+    EDP = DP at EP = 1.
+    """
+    for param in module.parameters():
+        param.allreduce = False
 
 
 class Experts(nn.Module):
-    """A bank of ``num_experts`` :class:`ExpertMLP`s executed sequentially."""
+    """A bank of ``num_local_experts`` :class:`ExpertMLP`s executed sequentially."""
 
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.num_experts = config.num_moe_experts
+        self.local_expert_indices = _local_expert_indices(config)
+        self.num_local_experts = len(self.local_expert_indices)
         self.local_experts = nn.ModuleList(
-            [ExpertMLP(config) for _ in range(self.num_experts)]
+            _build_local_experts(config, self.local_expert_indices)
         )
+        _mark_expert_params(self)
 
     def forward(
-        self, permuted_tokens: torch.Tensor, tokens_per_expert: torch.Tensor
+        self,
+        permuted_tokens: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        permuted_probs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run each expert on its slice of the permuted tokens.
         e.g tokens_per_expert = [2, 3] (2 tokens for expert 0, 3 tokens for expert 1)
@@ -136,9 +233,12 @@ class Experts(nn.Module):
 
         Args:
             permuted_tokens: ``(num_routed_tokens, hidden)``, grouped by expert.
-            tokens_per_expert: ``(num_experts,)`` rows owned by each expert, in
-                order — i.e. the split sizes of ``permuted_tokens``.
+            tokens_per_expert: ``(num_local_experts,)`` rows owned by each local
+                expert, in order — i.e. the split sizes of ``permuted_tokens``.
+            permuted_probs: ``(num_routed_tokens,)`` router probabilities, given
+                only by the all-to-all dispatcher; applied before ``fc2``.
         """
+        _check_num_groups(tokens_per_expert, self.num_local_experts)
         # .tolist() is a device->host copy, so it blocks until the router's
         # kernels retire: on a timeline this range absorbs the routing work.
         with nvtx_range("tokens-per-expert sync"):
@@ -148,9 +248,10 @@ class Experts(nn.Module):
         for i, (expert, count) in enumerate(zip(self.local_experts, counts)):
             # The token count is in the label so expert imbalance (the thing the
             # aux loss fights) is visible straight off the timeline.
-            with nvtx_range(f"expert {i} ({count} tokens)"):
+            with nvtx_range(f"expert {self.local_expert_indices[i]} ({count} tokens)"):
                 chunk = permuted_tokens[offset : offset + count]
-                outputs.append(expert(chunk))
+                probs = None if permuted_probs is None else permuted_probs[offset : offset + count]
+                outputs.append(expert(chunk, probs))
             offset += count
         with nvtx_range("concat expert outputs"):
             return torch.cat(outputs, dim=0)
@@ -167,6 +268,10 @@ class GroupedExperts(nn.Module):
         fc1_bias    (E, ffn_per_partition)              column-parallel shard
         fc2_weight  (E, d_model, ffn_per_partition)     row-parallel shard
         fc2_bias    (E, d_model)                        replicated across TP
+
+    ``E`` here is the number of *local* experts, ``num_moe_experts / EP``.
+    ``fc2_bias`` is ``None`` when ``moe_expert_fc2_bias`` is off (always, with
+    the all-to-all dispatcher).
 
     :func:`torch.nn.functional.grouped_mm` takes a 2-D ``(rows, K)`` activation,
     a 3-D ``(E, K, N)`` weight, and a 1-D int32 ``offs`` of *cumulative* row
@@ -190,28 +295,28 @@ class GroupedExperts(nn.Module):
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
         self.num_experts = config.num_moe_experts
+        self.local_expert_indices = _local_expert_indices(config)
+        self.num_local_experts = len(self.local_expert_indices)
         self.d_model = config.d_model
         ffn = config.moe_ffn_hidden_size
         self.ffn_per_partition = ffn // mpu.get_tensor_model_parallel_world_size()
         self.act = nn.GELU()
         self.segment_sum_backend = config.moe_segment_sum_backend
+        self.explicit_expert_comm = _explicit_expert_comm(config)
 
         # Build the weights by instantiating the very layers :class:`Experts`
         # would have used and stacking their initialized tensors. This keeps the
         # (tp-rank-aware, RNG-tracked) init logic in exactly one place, and makes
         # the stacked weights bit-identical to the sequential path for a given
         # seed — which is what ``tools/check_grouped_experts.py`` leans on.
-        fc1_w, fc1_b, fc2_w, fc2_b = [], [], [], []
-        for _ in range(self.num_experts):
-            expert = ExpertMLP(config)
-            fc1_w.append(expert.fc1.weight.detach().clone())
-            fc1_b.append(expert.fc1.bias.detach().clone())
-            fc2_w.append(expert.fc2.weight.detach().clone())
-            fc2_b.append(expert.fc2.bias.detach().clone())
-        self.fc1_weight = nn.Parameter(torch.stack(fc1_w))
-        self.fc1_bias = nn.Parameter(torch.stack(fc1_b))
-        self.fc2_weight = nn.Parameter(torch.stack(fc2_w))
-        self.fc2_bias = nn.Parameter(torch.stack(fc2_b))
+        experts = _build_local_experts(config, self.local_expert_indices)
+        self.fc1_weight = nn.Parameter(torch.stack([e.fc1.weight.detach() for e in experts]))
+        self.fc1_bias = nn.Parameter(torch.stack([e.fc1.bias.detach() for e in experts]))
+        self.fc2_weight = nn.Parameter(torch.stack([e.fc2.weight.detach() for e in experts]))
+        if config.moe_expert_fc2_bias:
+            self.fc2_bias = nn.Parameter(torch.stack([e.fc2.bias.detach() for e in experts]))
+        else:
+            self.register_parameter("fc2_bias", None)
 
         # Which of these are TP *shards* is obvious for Column/RowParallelLinear
         # from the module type, but not here — this one module holds both kinds.
@@ -220,6 +325,7 @@ class GroupedExperts(nn.Module):
         # like RowParallelLinear's bias it is replicated and must match.
         for shard in (self.fc1_weight, self.fc1_bias, self.fc2_weight):
             shard.tensor_model_parallel = True
+        _mark_expert_params(self)
 
         self._warned_fallback = False
 
@@ -272,14 +378,20 @@ class GroupedExperts(nn.Module):
 
     # ------------------------------------------------------------------ #
     def forward(
-        self, permuted_tokens: torch.Tensor, tokens_per_expert: torch.Tensor
+        self,
+        permuted_tokens: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        permuted_probs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the whole expert bank on ``permuted_tokens``.
 
         Args:
             permuted_tokens: ``(num_routed_tokens, d_model)`` sorted by expert.
-            tokens_per_expert: ``(num_experts,)`` rows owned by each expert.
+            tokens_per_expert: ``(num_local_experts,)`` rows owned by each expert.
+            permuted_probs: ``(num_routed_tokens,)`` router probabilities, given
+                only by the all-to-all dispatcher; applied before ``fc2``.
         """
+        _check_num_groups(tokens_per_expert, self.num_local_experts)
         with nvtx_range("group-offsets"):
             # Cumulative row counts = the group boundaries grouped_mm wants.
             # ``offs[-1] == num_routed_tokens``: the dispatcher emits exactly
@@ -293,11 +405,16 @@ class GroupedExperts(nn.Module):
         # Same as ColumnParallelLinear(sequence_parallel=False): identity in
         # forward, all-reduce of the input gradient across TP in backward.
         # Doing it once for the whole bank replaces num_experts collectives.
-        x = copy_to_tensor_model_parallel_region(permuted_tokens)
+        if self.explicit_expert_comm:
+            x = permuted_tokens
+        else:
+            x = copy_to_tensor_model_parallel_region(permuted_tokens)
 
         dtype = self._grouped_mm_dtype(x)
         if dtype is None:
-            return self._forward_reference(x, tokens_per_expert, row_expert, offs)
+            return self._forward_reference(
+                x, tokens_per_expert, row_expert, offs, permuted_probs
+            )
 
         with nvtx_range("grouped fc1"):
             # Weights are stored (E, N, K) like nn.Linear; grouped_mm wants
@@ -313,7 +430,7 @@ class GroupedExperts(nn.Module):
                 self.fc1_bias.to(dtype), row_expert, offs, self.segment_sum_backend
             )
         with nvtx_range("activation"):
-            h = self.act(h)
+            h = _apply_probs(self.act(h), permuted_probs)
         with nvtx_range("grouped fc2"):
             out = _grouped_mm(
                 h, self.fc2_weight.to(dtype).transpose(-2, -1), offs=offs
@@ -327,16 +444,25 @@ class GroupedExperts(nn.Module):
         offs: torch.Tensor,
         like: torch.Tensor,
     ) -> torch.Tensor:
-        """Reduce fc2's partial sums across TP, then add the replicated bias."""
-        with nvtx_range("expert all-reduce"):
-            # One all-reduce for the entire expert bank, where the sequential
-            # path posted one per expert.
-            out = reduce_from_tensor_model_parallel_region(out.contiguous())
+        """Reduce fc2's partial sums across TP, then add the replicated bias.
+
+        With ``explicit_expert_comm`` the partial sums are returned as they are,
+        for the dispatcher's reduce-scatter, and there is no bias.
+        """
+        if not self.explicit_expert_comm:
+            with nvtx_range("expert all-reduce"):
+                # One all-reduce for the entire expert bank, where the sequential
+                # path posted one per expert.
+                out = reduce_from_tensor_model_parallel_region(out.contiguous())
         # fc2's bias is replicated across the TP group, so — exactly as in
         # RowParallelLinear — it is added *after* the reduce. Adding it before
         # would scale it by the TP world size. Widen first so the add happens in
         # the same precision RowParallelLinear's `out + self.bias` would use.
         out = out.type_as(like)
+        if self.fc2_bias is None:
+            return out
+        if self.explicit_expert_comm:
+            raise RuntimeError("explicit_expert_comm: drop fc2_bias, the output is a partial sum")
         return out + _SegmentBroadcast.apply(
             self.fc2_bias.to(out.dtype), row_expert, offs, self.segment_sum_backend
         )
@@ -347,6 +473,7 @@ class GroupedExperts(nn.Module):
         tokens_per_expert: torch.Tensor,
         row_expert: torch.Tensor,
         offs: torch.Tensor,
+        permuted_probs: torch.Tensor | None,
     ) -> torch.Tensor:
         """Loop-over-experts equivalent, for CPU / non-bf16 / pre-SM80 runs.
 
@@ -367,8 +494,9 @@ class GroupedExperts(nn.Module):
         offset = 0
         for i, count in enumerate(counts):
             chunk = x[offset : offset + count]
+            probs = None if permuted_probs is None else permuted_probs[offset : offset + count]
             h = self.act(F.linear(chunk, self.fc1_weight[i], self.fc1_bias[i]))
-            outputs.append(F.linear(h, self.fc2_weight[i], None))
+            outputs.append(F.linear(_apply_probs(h, probs), self.fc2_weight[i], None))
             offset += count
         out = torch.cat(outputs, dim=0)
         return self._finish(out, row_expert, offs, x)

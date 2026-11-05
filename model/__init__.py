@@ -22,6 +22,7 @@ from .moe import (
     collect_aux_losses_for_logging,
 )
 from .random import (
+    expert_parallel_rng,
     get_rng_tracker,
     model_parallel_manual_seed,
     tensor_model_parallel_rng,
@@ -108,6 +109,7 @@ __all__ = [
     "get_tensor_model_parallel_group",
     "get_tensor_model_parallel_rank",
     "get_tensor_model_parallel_world_size",
+    "expert_parallel_rng",
     "get_rng_tracker",
     "initialize_model_parallel",
     "is_pipeline_first_stage",

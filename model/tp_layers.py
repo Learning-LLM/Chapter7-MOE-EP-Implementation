@@ -33,6 +33,10 @@ class ColumnParallelLinear(nn.Module):
     ``Y = X @ A^T + b`` where ``A = [A_1 | A_2 | ... | A_p]`` and each rank
     owns one ``A_i``. When ``gather_output=False`` (the usual case inside a
     block), every rank keeps its slice ``Y_i = X @ A_i^T``.
+
+    ``explicit_expert_comm=True`` (Megatron's name) drops the layer's own TP
+    communication: the all-to-all token dispatcher all-gathers the input over
+    TP before the experts and reduce-scatters the input gradient after them.
     """
 
     def __init__(
@@ -43,11 +47,15 @@ class ColumnParallelLinear(nn.Module):
         bias: bool = True,
         gather_output: bool = False,
         sequence_parallel: bool | None = None,
+        explicit_expert_comm: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
+        if explicit_expert_comm and gather_output:
+            raise ValueError("explicit_expert_comm cannot gather_output")
         self.gather_output = gather_output
+        self.explicit_expert_comm = explicit_expert_comm
         if sequence_parallel is None:
             sequence_parallel = mpu.sequence_parallel_is_enabled()
         self.sequence_parallel = sequence_parallel and _tp_world_size() > 1
@@ -82,7 +90,7 @@ class ColumnParallelLinear(nn.Module):
                 nn.init.uniform_(self.bias, -bound, bound)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.sequence_parallel or _tp_world_size() == 1:
+        if self.sequence_parallel or self.explicit_expert_comm or _tp_world_size() == 1:
             input_parallel = x
         else:
             input_parallel = copy_to_tensor_model_parallel_region(x)
@@ -98,6 +106,11 @@ class RowParallelLinear(nn.Module):
 
     Each rank computes a partial matmul; outputs are all-reduced (or
     reduce-scattered when ``sequence_parallel`` is enabled).
+
+    ``explicit_expert_comm=True`` returns the partial sum as-is, for the token
+    dispatcher to reduce-scatter. A bias cannot be added to a partial sum
+    without counting it ``tp`` times, so the layer must have none by the time
+    it runs.
     """
 
     def __init__(
@@ -108,11 +121,15 @@ class RowParallelLinear(nn.Module):
         bias: bool = True,
         input_is_parallel: bool = True,
         sequence_parallel: bool | None = None,
+        explicit_expert_comm: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
+        if explicit_expert_comm and not input_is_parallel:
+            raise ValueError("explicit_expert_comm needs input_is_parallel=True")
         self.input_is_parallel = input_is_parallel
+        self.explicit_expert_comm = explicit_expert_comm
         if sequence_parallel is None:
             sequence_parallel = mpu.sequence_parallel_is_enabled()
         self.sequence_parallel = sequence_parallel and _tp_world_size() > 1
@@ -159,6 +176,10 @@ class RowParallelLinear(nn.Module):
 
         out = F.linear(input_parallel, self.weight, None)
 
+        if self.explicit_expert_comm:
+            if self.bias is not None:
+                raise RuntimeError("explicit_expert_comm: drop the bias, the output is a partial sum")
+            return out
         if self.sequence_parallel:
             out = reduce_scatter_to_sequence_parallel_region(out)
         else:
