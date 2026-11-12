@@ -42,7 +42,7 @@ work is split into phases that each end in something testable.
 | 1 | Process groups for EP, configuration and CLI flags | ✅ done |
 | 2 | Communication primitives: all-to-all, uneven all-gather / reduce-scatter | ✅ done |
 | 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | ✅ done |
-| 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | will be implemented and updated |
+| 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | ✅ done |
 | 5 | The all-to-all token dispatcher, wired into the MoE layer | will be implemented and updated |
 | 6 | Gradient sync: expert gradients over the expert-data-parallel group | will be implemented and updated |
 | 7 | Global gradient norm and clipping | will be implemented and updated |
@@ -620,10 +620,119 @@ bugs were patched in, and each was caught:
 
 ## Phase 4 — Router under sequence parallelism
 
-Will be implemented and updated. Scope: with the all-to-all dispatcher each TP
-rank routes only its own sequence shard, so the aux-loss token counts are
-summed over TP, the z-loss coefficient is divided by TP, and the router weight's
-gradient is summed over TP like a LayerNorm's.
+Chapter 6 all-gathers the sequence *before* the router, so every TP rank routes
+all `T` tokens identically. The all-to-all dispatcher doesn't gather: each TP
+rank routes only its own `T / tp` shard, and different ranks route different
+tokens. The router weight is still replicated, but three things computed from
+it are now partial on each rank. In
+[`model/moe/router.py`](model/moe/router.py) each is completed over TP, as
+Megatron does. This is only active when the router is *sequence-partitioned*
+(all-to-all dispatcher and TP > 1); the all-gather path is unchanged.
+
+Megatron's all-gather dispatcher gathers *after* the router, so Megatron's
+router always sees a shard under SP and always does this.
+
+### The aux loss
+
+The load-balancing loss for `E` experts and top-`k` is
+
+```
+aux = coeff · E / (k · T²) · Σ_i  P_i · f_i
+        P_i = Σ_tokens score(token, i)     probability mass on expert i
+        f_i = tokens routed to expert i
+```
+
+Both `P_i` and `f_i` are sums over tokens, and each rank only has its own. The
+fix is asymmetric:
+
+* `f_i` is a count, with no gradient. It is all-reduced over TP, and `T` becomes
+  `T_local · tp`.
+* `P_i` stays local. Each rank's loss is then `coeff · E / (k·T²) · Σ_i P_i^(rank) · f_i`,
+  and the sum of those over the TP ranks is exactly the full-sequence loss. Each
+  rank back-propagates only its own share, through its own tokens, and the TP
+  sum of the router weight's gradient (below) puts the shares together.
+
+What gets *logged* must be the full value, not rank 0's share. The same
+all-reduce therefore also carries the detached probability sums, so every rank
+can compute the full-sequence loss without a second collective:
+
+```python
+stats = torch.cat([tokens_per_expert.float(), scores.detach().sum(dim=0)])
+dist.all_reduce(stats, group=mpu.get_tensor_model_parallel_group())
+tokens_per_expert = stats[: self.num_experts]
+sequence_probs = stats[self.num_experts :].unsqueeze(0)
+num_tokens = num_tokens * self.tp_size
+```
+
+### The z-loss
+
+`z = coeff · mean_tokens(logsumexp(logits)²)` is a mean. A rank's mean over its
+`T / tp` tokens, times `1 / tp`, is its share of the mean over all `T`, so the
+coefficient is divided by `tp` (Megatron's `moe_z_loss_coeff / tp_cp_group.size()`).
+
+### The router weight's gradient
+
+Each rank's router gradient now comes from its own tokens only, like a
+LayerNorm's under SP. The weight is tagged with Megatron's marker,
+`weight.sequence_parallel = True`.
+`Transformer.parameters_for_sequence_parallel_allreduce()`, which every
+`--grad-sync-impl` uses to decide what to sum over TP, now returns tagged
+parameters as well as the LayerNorms. On the all-gather path it returns exactly
+the same parameters as before, in the same order.
+
+### Compiled routing
+
+`--moe-compile-routing` fuses gating, top-k and both losses into one
+`torch.compile` graph, and the count all-reduce can't go inside it. For a
+sequence-partitioned router it is rejected at startup for now. Phase 5, which
+also has to redo the compiled permutation for the new dispatcher, will revisit
+it.
+
+### Checking it yourself
+
+[`tools/check_router.py`](tools/check_router.py) runs two routers on the same
+tokens and weights:
+* the **reference** is the all-gather router on all `T` tokens;
+* the **router under test** is the all-to-all router, with each TP rank on its
+  shard.
+
+The weight gradient of the router under test is summed over TP through
+`parameters_for_sequence_parallel_allreduce()`, as the gradient sync does it.
+Each rank then compares, for its own rows:
+* the routing map, exactly;
+* the probabilities;
+* the logged aux loss;
+* the input gradient;
+* the router weight gradient.
+
+The loss coefficients are large (aux 1.0, z 0.1), and every configuration also
+runs with *no* main-loss gradient. A mis-scaled loss could otherwise hide behind
+the main gradient: with the z-loss coefficient left undivided, the error is
+only 2e-3 when the main gradient is present, but 0.71 without it.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_router \
+    --tensor-model-parallel-size 2
+```
+
+```
+world=4 tp=2 tokens=96 (48 per TP rank)
+
+[ok] softmax pre_softmax=False main+aux+z routing map identical
+[ok] softmax pre_softmax=False main+aux+z probs, aux loss and grads match  (max rel err 1.9e-07 in router weight grad)
+[ok] softmax pre_softmax=False aux+z only routing map identical
+[ok] softmax pre_softmax=False aux+z only probs, aux loss and grads match  (max rel err 2.3e-07 in router weight grad)
+...
+[ok] sigmoid pre_softmax=False aux+z only probs, aux loss and grads match  (max rel err 2.0e-07 in router weight grad)
+
+PASS
+```
+
+It passes at TP = 2 and TP = 4, at rounding level (~2e-7). Three mutants each
+fail six of the twelve checks:
+* the counts not all-reduced: the logged aux loss is 75% off;
+* the z-loss coefficient not divided by TP;
+* the weight left untagged, so its gradient isn't summed: about 60% off.
 
 ## Phase 5 — The all-to-all token dispatcher
 

@@ -12,15 +12,30 @@ optional z-loss. Their gradients are injected during the main backward via
 :class:`MoEAuxLossAutoScaler`, so the router learns to spread tokens evenly
 without the aux loss ever being added to the scalar training loss.
 
+**Sequence-partitioned routing.** With the all-to-all dispatcher and TP > 1,
+the sequence is *not* gathered before the router: each TP rank routes only its
+own ``1/tp`` shard of the tokens. The router weight is still replicated, but
+three things now span the TP group, as in Megatron:
+
+* the aux loss's per-expert token counts are summed over TP, and its token
+  total is ``T_local · tp``. The probability sums stay local, so each rank
+  holds the share of the full-sequence loss that comes from its own tokens;
+* the z-loss coefficient is divided by ``tp``, turning each rank's mean over
+  its shard into its share of the mean over the sequence;
+* the router weight is tagged ``sequence_parallel``, so its gradient (a
+  partial sum, like a LayerNorm's under SP) is summed over TP.
+
 Trimmed from ``megatron/core/transformer/moe/router.py``.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .. import parallel_state as mpu
 from ..config import TransformerConfig
 from ..nvtx import nvtx_range
 from .moe_utils import (
@@ -49,13 +64,23 @@ class TopKRouter(nn.Module):
         self.weight = nn.Parameter(torch.empty(self.num_experts, config.d_model))
         nn.init.normal_(self.weight, mean=0.0, std=config.init_std)
 
+        self.tp_size = mpu.get_tensor_model_parallel_world_size()
+        self.sequence_partitioned = (
+            config.moe_token_dispatcher_type == "alltoall" and self.tp_size > 1
+        )
+        if self.sequence_partitioned:
+            self.weight.sequence_parallel = True
+
     def gating(self, x: torch.Tensor) -> torch.Tensor:
         """Router logits, computed in fp32 regardless of the activation dtype."""
         return F.linear(x.float(), self.weight.float())
 
     def _apply_z_loss(self, logits: torch.Tensor) -> torch.Tensor:
         if self.z_loss_coeff is not None and self.z_loss_coeff > 0 and self.training:
-            z_loss = z_loss_func(logits, self.z_loss_coeff)
+            coeff = self.z_loss_coeff
+            if self.sequence_partitioned:
+                coeff = coeff / self.tp_size
+            z_loss = z_loss_func(logits, coeff)
             logits = MoEAuxLossAutoScaler.apply(logits, z_loss)
         return logits
 
@@ -77,6 +102,15 @@ class TopKRouter(nn.Module):
         )
         tokens_per_expert = aux_routing_map.sum(dim=0)
         num_tokens = logits.shape[0]
+        sequence_probs = None
+        if self.sequence_partitioned:
+            # One all-reduce carries what the loss needs (the counts) and what
+            # only the logged value needs (the probability sums, detached).
+            stats = torch.cat([tokens_per_expert.float(), scores.detach().sum(dim=0)])
+            dist.all_reduce(stats, group=mpu.get_tensor_model_parallel_group())
+            tokens_per_expert = stats[: self.num_experts]
+            sequence_probs = stats[self.num_experts :].unsqueeze(0)
+            num_tokens = num_tokens * self.tp_size
         aux_loss = switch_load_balancing_loss_func(
             probs=scores,
             tokens_per_expert=tokens_per_expert,
@@ -85,7 +119,21 @@ class TopKRouter(nn.Module):
             num_experts=self.num_experts,
             moe_aux_loss_coeff=self.aux_loss_coeff,
         )
-        save_aux_loss_for_logging(aux_loss / self.aux_loss_coeff)
+        if sequence_probs is None:
+            save_aux_loss_for_logging(aux_loss / self.aux_loss_coeff)
+        else:
+            # This rank's aux_loss is only its tokens' share; log the whole
+            # sequence's, as the all-gather path does.
+            save_aux_loss_for_logging(
+                switch_load_balancing_loss_func(
+                    probs=sequence_probs,
+                    tokens_per_expert=tokens_per_expert,
+                    total_num_tokens=num_tokens,
+                    topk=self.topk,
+                    num_experts=self.num_experts,
+                    moe_aux_loss_coeff=1.0,
+                )
+            )
         probs = MoEAuxLossAutoScaler.apply(probs, aux_loss)
         return probs
 

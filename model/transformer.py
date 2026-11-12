@@ -193,9 +193,14 @@ class Transformer(nn.Module):
         return n
 
     def parameters_for_sequence_parallel_allreduce(self):
-        """Replicated params (LayerNorm) need a TP all-reduce when SP is on."""
+        """Replicated params that need a TP all-reduce when SP is on.
+
+        Each TP rank computes their gradient from its own sequence shard only:
+        the LayerNorms, and params tagged ``sequence_parallel`` (Megatron's
+        marker; the router, when it routes a sequence shard).
+        """
         for module in self.modules():
-            if isinstance(module, SequenceParallelLayerNorm):
-                for param in module.parameters():
-                    if param.requires_grad:
-                        yield param
+            is_layer_norm = isinstance(module, SequenceParallelLayerNorm)
+            for param in module.parameters(recurse=False):
+                if param.requires_grad and (is_layer_norm or getattr(param, "sequence_parallel", False)):
+                    yield param

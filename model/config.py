@@ -173,6 +173,13 @@ class TransformerConfig:
                 "moe_token_dispatcher_type='alltoall' with tensor_model_parallel_size > 1 "
                 "needs sequence_parallel"
             )
+        # Each TP rank then routes its own sequence shard, and the aux loss
+        # needs a TP all-reduce that the fused routing graph cannot contain.
+        if dispatcher == "alltoall" and self.tensor_model_parallel_size > 1 and self.moe_compile_routing:
+            raise ValueError(
+                "moe_compile_routing is not supported with moe_token_dispatcher_type='alltoall' "
+                "and tensor_model_parallel_size > 1"
+            )
         if self.moe_expert_fc2_bias is None:
             self.moe_expert_fc2_bias = dispatcher == "allgather"
         elif self.moe_expert_fc2_bias and dispatcher == "alltoall":
