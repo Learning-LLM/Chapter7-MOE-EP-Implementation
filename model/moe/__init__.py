@@ -1,4 +1,4 @@
-"""Mixture-of-experts building blocks (no expert parallelism — that comes next).
+"""Mixture-of-experts building blocks, with optional expert parallelism.
 
 A MoE layer replaces the dense MLP with many expert MLPs plus a router that sends
 each token to only its top-k experts, so model capacity grows without growing
@@ -12,12 +12,13 @@ from .moe_utils import (
     collect_aux_losses_for_logging,
 )
 from .router import TopKRouter
-from .token_dispatcher import MoETokenDispatcher
+from .token_dispatcher import MoEAlltoAllTokenDispatcher, MoETokenDispatcher
 
 __all__ = [
     "Experts",
     "ExpertMLP",
     "GroupedExperts",
+    "MoEAlltoAllTokenDispatcher",
     "MoEAuxLossAutoScaler",
     "MoELayer",
     "MoETokenDispatcher",

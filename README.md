@@ -43,7 +43,7 @@ work is split into phases that each end in something testable.
 | 2 | Communication primitives: all-to-all, uneven all-gather / reduce-scatter | ✅ done |
 | 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | ✅ done |
 | 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | ✅ done |
-| 5 | The all-to-all token dispatcher, wired into the MoE layer | will be implemented and updated |
+| 5 | The all-to-all token dispatcher, wired into the MoE layer | ✅ done |
 | 6 | Gradient sync: expert gradients over the expert-data-parallel group | will be implemented and updated |
 | 7 | Global gradient norm and clipping | will be implemented and updated |
 | 8 | Startup verification, checkpointing and logging | will be implemented and updated |
@@ -684,9 +684,9 @@ the same parameters as before, in the same order.
 
 `--moe-compile-routing` fuses gating, top-k and both losses into one
 `torch.compile` graph, and the count all-reduce can't go inside it. For a
-sequence-partitioned router it is rejected at startup for now. Phase 5, which
-also has to redo the compiled permutation for the new dispatcher, will revisit
-it.
+sequence-partitioned router it is rejected at startup. Phase 5 makes the
+compiled permutations work with the new dispatcher, so compiled routing is
+available with the all-to-all dispatcher at TP = 1.
 
 ### Checking it yourself
 
@@ -736,9 +736,83 @@ fail six of the twelve checks:
 
 ## Phase 5 — The all-to-all token dispatcher
 
-Will be implemented and updated. Scope: count exchange over TP×EP, permutation,
-all-to-all over EP, all-gather over TP, sort by local expert, and the mirror
-image on the way back; plus a layer-level test comparing EP = N against EP = 1.
+Phases 2–4 built the pieces; this phase puts them together.
+`MoEAlltoAllTokenDispatcher` in
+[`model/moe/token_dispatcher.py`](model/moe/token_dispatcher.py) is Megatron's
+dispatcher of the same name, dropless. It runs exactly the eleven steps of
+[the walkthrough in phase 2](#the-whole-flow-on-an-example), and
+[`model/moe/moe_layer.py`](model/moe/moe_layer.py) uses it when
+`--moe-token-dispatcher-type alltoall`.
+
+### The layer
+
+With the all-to-all dispatcher the MoE layer is simpler than chapter 6's. Each
+TP rank routes its own sequence shard (phase 4), and the tokens come back as
+that same shard:
+
+```python
+tokens = hidden_states.reshape(-1, d)
+probs, routing_map = self.router(tokens)
+x, tokens_per_expert, permuted_probs = self.token_dispatcher.dispatch(tokens, probs, routing_map)
+y = self.experts(x, tokens_per_expert, permuted_probs)
+output = self.token_dispatcher.combine(y).reshape(shape)
+```
+
+Three things from chapter 6 are gone:
+* the all-gather of the sequence before the router;
+* the broadcast that kept routing identical across TP;
+* the reduce-scatter at the end.
+
+The all-gather path is unchanged. A 2-layer model at TP = 2 with SP gives
+bit-identical loss and gradients to the phase 4 commit, with both expert
+implementations.
+
+### One host sync per layer
+
+Every collective in steps 4, 5, 9 and 10 needs its split sizes as Python
+integers. All of them are read off one table, the `[tp, ep, E]` count table
+gathered in step 2, so there is exactly one device-to-host copy per layer:
+
+```python
+counts = self._gather_counts(routing_map.sum(dim=0))        # step 2, on the device
+tokens, probs, sorted_indices, _ = permute_indexed(...)    # step 3, queued before the sync
+splits = self._split_sizes(counts.tolist())                # the one sync
+```
+
+Permutation 1 is queued *before* the `.tolist()`, so the GPU has work while the
+CPU waits. `tokens_per_expert`, which the experts need, is computed from the
+table on the device and never crosses to the host.
+
+With TP = EP = 1 there is nothing to exchange. The dispatcher stops after
+permutation 1 and never syncs, so `--cuda-graph` still works there.
+
+### The details
+
+* **Communication dtype.** Under autocast, tokens are cast to bf16 *before* the
+  all-to-all. The experts would cast them anyway, and this halves the bytes on
+  the wire.
+* **Permutation 2 is only needed with more than one local expert.** With one,
+  the sort order is the identity, and the copy is skipped (Megatron's
+  `num_local_experts > 1`).
+* **The TP reduce-scatter runs in fp32,** then casts back, as in Megatron. It
+  sums the two TP halves' partial fc2 outputs (phase 3: no TP communication
+  inside the experts).
+* **No probabilities in step 11.** They were applied inside the expert, before
+  fc2 (phase 3), so `unpermute_indexed` now accepts `probs=None` and just sums a
+  token's top-k rows.
+* **Compiled routing** (`--moe-compile-routing`) now covers this dispatcher too:
+  permutation 1 and step 11 use the compiled `permute_indexed` /
+  `unpermute_indexed`. The compiled *router* is still rejected for a
+  sequence-partitioned router (TP > 1, see phase 4), so in practice this means
+  TP = 1 with any EP.
+
+### What an expert's gradient now means
+
+With EP, expert 3's tokens come from every DP rank in its EP group. Its
+gradient after backward is therefore already the *sum* over those DP ranks,
+where a dense parameter's gradient covers only its own rank's tokens. Phase 6
+has to take this into account: expert gradients are summed only over the
+expert-data-parallel group, but divided by the full DP size.
 
 ## Phase 6 — Gradient sync
 

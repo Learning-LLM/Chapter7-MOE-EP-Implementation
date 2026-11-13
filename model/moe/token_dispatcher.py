@@ -11,23 +11,40 @@ tokens" to run a single matmul. The dispatcher bridges the two:
   positions, weighting each by the router probability and summing a token's
   top-k contributions.
 
-In a full Megatron run this is also where the cross-device **All-to-All** (expert
-parallelism) lives. We deliberately leave that out — this is a purely *local*
-dispatcher — and add it in the next chapter.
+Two dispatchers live here:
 
-With ``compiled=True`` both halves run as ``torch.compile``'d graphs (see
+:class:`MoETokenDispatcher`
+    Purely local, for ``moe_token_dispatcher_type="allgather"`` (chapter 6):
+    the MoE layer has already all-gathered the sequence, so every rank holds
+    every token and every expert.
+
+:class:`MoEAlltoAllTokenDispatcher`
+    Megatron's dispatcher of the same name, for expert parallelism. Tokens
+    travel over an all-to-all to the EP rank that holds their expert, are
+    all-gathered over TP so both halves of an expert see them, and come back
+    the same way. The README's phase 2 section walks one layer through it.
+
+With ``compiled=True`` the permutations run as ``torch.compile``'d graphs (see
 :func:`~model.moe.moe_utils.permute_indexed`); the result is the same.
 """
 
 from __future__ import annotations
 
-import torch
+from typing import NamedTuple
 
+import torch
+import torch.distributed as dist
+
+from .. import parallel_state as mpu
+from ..mappings import all_to_all, gather_along_first_dim, reduce_scatter_along_first_dim
+from ..nvtx import nvtx_range
 from .moe_utils import (
     compiled_permute_indexed,
     compiled_unpermute_indexed,
     permute,
+    permute_indexed,
     unpermute,
+    unpermute_indexed,
 )
 
 
@@ -91,4 +108,162 @@ class MoETokenDispatcher:
             )
         self._routing_map = self._probs = self._permuted_probs = None
         self._sorted_indices = self._restore_shape = None
+        return output
+
+
+class _Splits(NamedTuple):
+    """One layer's split sizes, all read off the gathered count table."""
+
+    input: list[int]  # [ep] rows I send to each EP rank
+    output: list[int]  # [ep] rows I receive from each EP rank
+    output_tp: list[int]  # [tp] rows each rank of my TP group received
+    chunks: list[int]  # [tp * ep * L] the all-gathered rows, chunked by (tp, source ep, local expert)
+
+
+def _sort_chunks(x: torch.Tensor, sizes: list[int], order: list[int]) -> torch.Tensor:
+    """Megatron's ``sort_chunks_by_idxs``: split ``x`` by ``sizes``, concatenate in ``order``."""
+    chunks = torch.split(x, sizes)
+    return torch.cat([chunks[i] for i in order])
+
+
+def _comm_dtype(x: torch.Tensor) -> torch.dtype:
+    """The dtype the experts will compute in. Sending tokens in it halves the bytes."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
+class MoEAlltoAllTokenDispatcher:
+    """Megatron's ``MoEAlltoAllTokenDispatcher``, dropless.
+
+    ``dispatch`` takes this rank's ``(T, H)`` tokens (a sequence shard under SP)
+    and returns the rows routed to *this rank's* experts, from every rank of its
+    TP × EP group, sorted by local expert, with their router probabilities.
+    ``combine`` is the mirror image and returns ``(T, H)``.
+
+    Every split size comes from one all-gather of the per-expert token counts
+    over TP × EP, followed by one device-to-host copy, so all ranks derive
+    mutually consistent sizes. With TP = EP = 1 there is nothing to exchange and
+    no host sync, and the dispatcher reduces to a local permutation.
+    """
+
+    def __init__(self, config, local_expert_indices: range) -> None:
+        self.num_experts = config.num_moe_experts
+        self.topk = config.moe_router_topk
+        self.compiled = config.moe_compile_routing
+        self.local_expert_indices = local_expert_indices
+        self.num_local_experts = len(local_expert_indices)
+        self.tp_size = mpu.get_tensor_model_parallel_world_size()
+        self.ep_size = mpu.get_expert_model_parallel_world_size()
+        self.tp_rank = mpu.get_tensor_model_parallel_rank()
+        self.ep_rank = mpu.get_expert_model_parallel_rank()
+        self.communicates = self.tp_size * self.ep_size > 1
+
+        tp, ep, num_local = self.tp_size, self.ep_size, self.num_local_experts
+        # The all-gathered rows arrive in chunks ordered (tp, source ep, local
+        # expert); the experts want them ordered (local expert, tp, source ep).
+        self._sort_order = [
+            (t * ep + e) * num_local + l for l in range(num_local) for t in range(tp) for e in range(ep)
+        ]
+        self._restore_order = [
+            l * tp * ep + t * ep + e for t in range(tp) for e in range(ep) for l in range(num_local)
+        ]
+        # Saved between dispatch() and combine() for one forward pass.
+        self._sorted_indices: torch.Tensor | None = None
+        self._num_tokens: int | None = None
+        self._output_dtype: torch.dtype | None = None
+        self._splits: _Splits | None = None
+
+    def _gather_counts(self, local_counts: torch.Tensor) -> torch.Tensor:
+        """``[tp, ep, E]``: how many tokens every rank of my TP × EP group routed to each expert."""
+        if not self.communicates:
+            return local_counts.view(1, 1, -1)
+        gathered = local_counts.new_empty(self.ep_size * self.tp_size, self.num_experts)
+        dist.all_gather_into_tensor(
+            gathered, local_counts.contiguous(), group=mpu.get_expert_tensor_and_model_parallel_group()
+        )
+        # The group is listed ep-major, tp-minor.
+        return gathered.view(self.ep_size, self.tp_size, self.num_experts).transpose(0, 1)
+
+    def _split_sizes(self, table: list[list[list[int]]]) -> _Splits:
+        start, num_local = self.local_expert_indices.start, self.num_local_experts
+        mine = table[self.tp_rank][self.ep_rank]
+        # [tp][source ep][local expert]: who sends how much to my experts.
+        local = [[row[start : start + num_local] for row in per_ep] for per_ep in table]
+        return _Splits(
+            input=[sum(mine[e * num_local : (e + 1) * num_local]) for e in range(self.ep_size)],
+            output=[sum(counts) for counts in local[self.tp_rank]],
+            output_tp=[sum(sum(counts) for counts in per_ep) for per_ep in local],
+            chunks=[n for per_ep in local for counts in per_ep for n in counts],
+        )
+
+    def dispatch(
+        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Send each token to its experts.
+
+        Returns ``(tokens, tokens_per_expert, permuted_probs)``: the rows for
+        this rank's local experts sorted by expert, ``(num_local_experts,)``
+        counts on the device, and each row's router probability.
+        """
+        num_tokens = hidden_states.shape[0]
+        with nvtx_range("count all-gather"):
+            counts = self._gather_counts(routing_map.sum(dim=0))
+            start, stop = self.local_expert_indices.start, self.local_expert_indices.stop
+            tokens_per_expert = counts[:, :, start:stop].sum(dim=(0, 1))
+
+        # Queued before the host sync below, so the GPU has work while the CPU
+        # waits for the counts.
+        with nvtx_range("permutation 1"):
+            permute_fn = compiled_permute_indexed if self.compiled else permute_indexed
+            tokens, permuted_probs, self._sorted_indices, _ = permute_fn(
+                hidden_states, probs, routing_map, num_tokens * self.topk
+            )
+            tokens = tokens.to(_comm_dtype(tokens))
+        self._num_tokens = num_tokens
+        self._output_dtype = hidden_states.dtype
+        self._splits = None
+        if not self.communicates:
+            return tokens, tokens_per_expert, permuted_probs
+
+        with nvtx_range("split-size sync"):
+            # The one device-to-host copy per layer: collectives need Python sizes.
+            splits = self._split_sizes(counts.tolist())
+        self._splits = splits
+        with nvtx_range("ep all-to-all"):
+            ep_group = mpu.get_expert_model_parallel_group()
+            tokens = all_to_all(ep_group, tokens, splits.output, splits.input)
+            permuted_probs = all_to_all(ep_group, permuted_probs, splits.output, splits.input)
+        with nvtx_range("tp all-gather"):
+            tp_group = mpu.get_tensor_model_parallel_group()
+            tokens = gather_along_first_dim(tokens, tp_group, splits.output_tp)
+            permuted_probs = gather_along_first_dim(permuted_probs, tp_group, splits.output_tp)
+        if self.num_local_experts > 1:
+            with nvtx_range("permutation 2"):
+                tokens = _sort_chunks(tokens, splits.chunks, self._sort_order)
+                permuted_probs = _sort_chunks(permuted_probs, splits.chunks, self._sort_order)
+        return tokens, tokens_per_expert, permuted_probs
+
+    def combine(self, expert_output: torch.Tensor) -> torch.Tensor:
+        """Bring the expert outputs back to their tokens; returns ``(T, H)``."""
+        splits = self._splits
+        y = expert_output
+        if splits is not None:
+            if self.num_local_experts > 1:
+                with nvtx_range("unpermutation 2"):
+                    sorted_sizes = [splits.chunks[i] for i in self._sort_order]
+                    y = _sort_chunks(y, sorted_sizes, self._restore_order)
+            if self.tp_size > 1:
+                with nvtx_range("tp reduce-scatter"):
+                    # Sum the TP halves' partial fc2 outputs in fp32, as Megatron does.
+                    dtype = y.dtype
+                    y = reduce_scatter_along_first_dim(
+                        y.float(), mpu.get_tensor_model_parallel_group(), splits.output_tp
+                    ).to(dtype)
+            with nvtx_range("ep all-to-all"):
+                y = all_to_all(mpu.get_expert_model_parallel_group(), y, splits.input, splits.output)
+        with nvtx_range("unpermutation 1"):
+            unpermute_fn = compiled_unpermute_indexed if self.compiled else unpermute_indexed
+            output = unpermute_fn(y.to(self._output_dtype), None, self._sorted_indices, self._num_tokens)
+        self._sorted_indices = self._num_tokens = self._output_dtype = self._splits = None
         return output

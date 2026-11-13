@@ -352,12 +352,18 @@ def permute_indexed(
 
 def unpermute_indexed(
     permuted_tokens: torch.Tensor,
-    permuted_probs: torch.Tensor,
+    permuted_probs: torch.Tensor | None,
     sorted_indices: torch.Tensor,
     num_tokens: int,
 ) -> torch.Tensor:
-    """:func:`unpermute` with the combine weights already in permuted order."""
-    weighted = permuted_tokens * permuted_probs.unsqueeze(-1).type_as(permuted_tokens)
+    """:func:`unpermute` with the combine weights already in permuted order.
+
+    ``permuted_probs=None`` sums a token's ``topk`` rows unweighted, for the
+    all-to-all dispatcher, whose experts have already applied the weights.
+    """
+    weighted = permuted_tokens
+    if permuted_probs is not None:
+        weighted = permuted_tokens * permuted_probs.unsqueeze(-1).type_as(permuted_tokens)
     output = weighted.new_zeros(num_tokens, weighted.shape[1])
     return output.index_add(0, sorted_indices, weighted)
 

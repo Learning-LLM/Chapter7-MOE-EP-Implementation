@@ -21,8 +21,15 @@ all-gather the sequence shards so every rank holds the whole token set (identica
 routing, matching per-expert counts), run the experts, then scatter the output
 back to a sequence shard. See :meth:`forward`.
 
+**The all-to-all dispatcher** (``moe_token_dispatcher_type="alltoall"``,
+expert parallelism) takes the other route, Megatron's: nothing is gathered
+before the router. Each TP rank routes its own sequence shard, so there is no
+routing to keep in sync across TP. The tokens then travel to the rank holding
+their expert and come back as the same shard, so nothing is scattered at the
+end either. See :class:`~model.moe.token_dispatcher.MoEAlltoAllTokenDispatcher`.
+
 This mirrors ``MoELayer`` in ``megatron/core/transformer/moe/moe_layer.py`` with
-all expert-parallel / inference / fp8 paths removed.
+the inference / fp8 / shared-expert paths removed.
 """
 
 from __future__ import annotations
@@ -41,25 +48,26 @@ from ..nvtx import nvtx_range
 from .experts import build_experts
 from .moe_utils import compiled_pack_routing, compiled_unpack_routing
 from .router import TopKRouter
-from .token_dispatcher import MoETokenDispatcher
+from .token_dispatcher import MoEAlltoAllTokenDispatcher, MoETokenDispatcher
 
 
 class MoELayer(nn.Module):
     def __init__(self, config: TransformerConfig) -> None:
         super().__init__()
-        if config.moe_token_dispatcher_type != "allgather":
-            raise NotImplementedError(
-                f"moe_token_dispatcher_type={config.moe_token_dispatcher_type!r} is not wired up yet"
-            )
         self.config = config
         self.router = TopKRouter(config)
-        self.token_dispatcher = MoETokenDispatcher(
-            num_experts=config.num_moe_experts,
-            topk=config.moe_router_topk,
-            compiled=config.moe_compile_routing,
-        )
         # Sequential per-expert MLPs, or one grouped GEMM over the whole bank.
         self.experts = build_experts(config)
+        if config.moe_token_dispatcher_type == "alltoall":
+            self.token_dispatcher = MoEAlltoAllTokenDispatcher(
+                config, self.experts.local_expert_indices
+            )
+        else:
+            self.token_dispatcher = MoETokenDispatcher(
+                num_experts=config.num_moe_experts,
+                topk=config.moe_router_topk,
+                compiled=config.moe_compile_routing,
+            )
 
     def _sync_routing_across_tp(
         self, probs: torch.Tensor, routing_map: torch.Tensor
@@ -109,7 +117,25 @@ class MoELayer(nn.Module):
         probs = probs + (probs_src - probs).detach()
         return probs, routing_map
 
+    def _forward_alltoall(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Route this rank's tokens, send them to their experts, bring them back."""
+        shape = hidden_states.shape
+        tokens = hidden_states.reshape(-1, shape[-1])
+        with nvtx_range("router"):
+            probs, routing_map = self.router(tokens)
+        with nvtx_range("dispatch"):
+            dispatched, tokens_per_expert, permuted_probs = self.token_dispatcher.dispatch(
+                tokens, probs, routing_map
+            )
+        with nvtx_range("experts"):
+            expert_output = self.experts(dispatched, tokens_per_expert, permuted_probs)
+        with nvtx_range("combine"):
+            output = self.token_dispatcher.combine(expert_output)
+        return output.reshape(shape)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.config.moe_token_dispatcher_type == "alltoall":
+            return self._forward_alltoall(hidden_states)
         sequence_parallel = self.config.sequence_parallel_enabled
 
         # --- All-gather dispatcher (sequence parallelism) -------------------- #
