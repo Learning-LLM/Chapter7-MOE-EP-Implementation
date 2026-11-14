@@ -45,7 +45,7 @@ work is split into phases that each end in something testable.
 | 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | ✅ done |
 | 5 | The all-to-all token dispatcher, wired into the MoE layer | ✅ done |
 | 6 | Gradient sync: expert gradients over the expert-data-parallel group | ✅ done |
-| 7 | Global gradient norm and clipping | will be implemented and updated |
+| 7 | Global gradient norm and clipping | ✅ done |
 | 8 | Startup verification, checkpointing and logging | will be implemented and updated |
 | 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | will be implemented and updated |
 | 10 | Drop-and-pad (fixed expert capacity) and CUDA graphs | will be implemented and updated |
@@ -935,9 +935,128 @@ largest error 1.3e-6. Two mutants:
 
 ## Phase 7 — Global gradient norm and clipping
 
-Will be implemented and updated. Scope: one norm shared by every rank (dense
-part over TP×PP, expert part over TP×EP×PP), so every rank clips by the same
-coefficient.
+Chapter 6 clips each rank's gradients by **that rank's own** norm
+(`torch.nn.utils.clip_grad_norm_` on its local parameters). That is only right
+when one rank holds the whole model:
+* **Under TP** the ranks hold different shards, so their norms differ. The
+  replicated parameters (embedding, LayerNorms, router, row-parallel biases)
+  have identical gradients on every TP rank, but get scaled by different
+  factors and drift apart whenever clipping kicks in.
+* **Under EP** it is worse. DP ranks in an EP group hold different experts, so
+  their norms differ, and even the attention weights they share would be
+  scaled differently: the DP replicas diverge.
+
+`clip_grad_norm` in [`train/distributed.py`](train/distributed.py) now uses
+Megatron's norm: the norm of the whole model's gradient, the same on every
+rank. When TP = PP = EP = 1 a rank's own norm already is that, and the code is
+chapter 6's, bit for bit.
+
+### Counting every gradient exactly once
+
+After the sync (phase 6), the copies of each gradient are:
+
+| Gradient | Identical across | One copy in each |
+|---|---|---|
+| dense TP shard (attention, LM head) | DP | TP × PP group |
+| dense, replicated across TP (embedding, LayerNorms, router, row biases) | DP and TP | TP × PP group, on TP rank 0 |
+| expert TP shard | EDP | TP × EP × PP group |
+
+So, as in Megatron:
+
+```python
+dense_sq  = Σ ‖g‖²  over dense params, TP replicas on TP rank 0 only;  all-reduce over TP × PP
+expert_sq = Σ ‖g‖²  over expert params (EP > 1);                       all-reduce over TP × EP × PP
+norm = sqrt(dense_sq + expert_sq)
+```
+
+"On TP rank 0 only" is Megatron's `param_is_not_tensor_parallel_duplicate`: a
+parameter counts on every TP rank if it is tagged `tensor_model_parallel`
+(a shard), otherwise only on TP rank 0. `ColumnParallelLinear`'s weight and
+bias and `RowParallelLinear`'s weight now carry that tag; the grouped experts'
+stacked shards already did. At EP = 1 the experts are counted with the dense
+part, like they are synced with it.
+
+Every rank then multiplies all its gradients by the same
+`min(1, max_norm / (norm + 1e-6))`. Duplicates are scaled too; they just
+aren't counted twice.
+
+`--clip-from-buckets` takes the norm over the flat buffers. A buffer that
+holds only counted tensors contributes its whole flat buffer. One that mixes
+shards with TP replicas (a dense bucket without SP holds both) contributes its
+counted views instead. The rescale is still one multiply per buffer.
+
+### A bug this found: the row-parallel bias under SP
+
+The first run of the check below was 0.28% off at TP = 2. The cause was not the
+norm. `RowParallelLinear` adds its bias *after* the reduce-scatter, to this
+rank's sequence shard only. Its gradient is therefore partial, like a
+LayerNorm's, but nothing summed it over TP. Since chapter 6, the attention
+output projection's bias has been drifting apart across TP ranks under SP.
+
+The fix is Megatron's (`layers.py`, `RowParallelLinear`): under SP the bias is
+tagged `sequence_parallel = True`. Then
+`parameters_for_sequence_parallel_allreduce()` returns it, and every
+`--grad-sync-impl` sums it over TP; the TP-sum bucket grows from 12 to 14
+tensors on the test model. This changes TP + SP runs from chapter 6, as the
+global norm does when clipping is active.
+
+### Checking it yourself
+
+[`tools/check_grad_norm.py`](tools/check_grad_norm.py) runs one forward and
+backward of a 2-layer MoE Transformer, syncs, and checks `clip_grad_norm`
+against a reference computed without the code under test:
+* every rank sums its gradients' squares in fp64, each divided by the number
+  of ranks holding an identical copy;
+* these sums are all-reduced over the whole world.
+
+Copies across DP and EDP follow from the sync. Copies across TP are found by
+*looking*: a gradient that is equal on every TP rank is a replica, anything
+else a shard. Nothing in the reference reads the tags. That is what caught the
+row-bias bug: the code's tags said "replica", the gradients said otherwise.
+
+For the stock path, `fused` and `fused --clip-from-buckets`, it checks:
+* the norm matches the reference;
+* the norm is bit-identical on every rank;
+* under the threshold, the gradients are untouched;
+* over it, every gradient is scaled by exactly the coefficient;
+* at EP > 1, the norm equals the same model's at EP = 1.
+
+At EP = 1 it uses chapter 6's configuration, expert fc2 bias included. The
+norm chapter 6 would have used is printed alongside.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_grad_norm \
+    --tensor-model-parallel-size 2 --expert-model-parallel-size 2
+```
+
+```
+world=4 tp=2 ep=2 dp=2 edp=1
+
+rank 0 [ok] sequential serial                     norm 2.611706 matches reference 2.611706  (rel err 6.5e-08; 15 TP replicas counted once)
+rank 0 [ok] sequential serial                     norm bit-identical on all 4 ranks
+rank 0 [ok] sequential serial                     under the threshold: gradients untouched
+rank 0 [ok] sequential serial                     over it: every gradient scaled by 0.5000  (max rel err 0.0e+00)
+rank 0 [ok] sequential serial                     norm equals EP = 1 (2.611706)  (rel err 0.0e+00)
+rank 0        sequential serial                     chapter 6's per-rank norm: 2.344739 .. 2.359141
+...
+
+PASS
+```
+
+It passes on 4 GPUs at TP×EP = 2×2, 1×2, 1×4, 2×1, 4×1 and 1×1, within
+1.1e-7. The last line shows what is being fixed: chapter 6's norms differ
+across ranks and are all too low, by about 10% at TP = 2, EP = 2. At TP = 1,
+EP = 2 they range from 1.933 to 1.980 against a true 2.016.
+
+Four mutants are each caught:
+* TP replicas counted on every TP rank: the norm is 29% too large;
+* the expert part summed over TP × PP instead of TP × EP × PP: 2–4% low, and
+  the ranks disagree;
+* chapter 6's per-rank norm: 2–10% low, and the ranks disagree;
+* the row-parallel bias left untagged (the bug above): 0.28% off.
+
+Not covered here: PP. Its stages only change which ranks the two all-reduces
+span, and phase 9 runs pipeline + EP end to end.
 
 ## Phase 8 — Verification, checkpointing and logging
 

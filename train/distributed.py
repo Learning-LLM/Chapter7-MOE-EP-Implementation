@@ -1017,29 +1017,102 @@ def clip_grad_norm(
     Falls back to the stock implementation whenever the chosen impl does not own
     the gradients, since there is then no flat buffer to read.
 
-    Two things this deliberately does not change. The norm is **this rank's**,
-    exactly as the stock call computes it: under tensor parallelism each rank
-    sees only its own shards, so neither version is the true norm of the whole
-    model. And the reduction order differs from summing per-parameter norms, so
-    the clip coefficient — and therefore the weights — will differ in the last
-    bits. That is the one place in this whole sequence where the result is not
-    expected to match ``serial`` to within reduction-order noise on the
-    *gradients*, because the difference lands on the update instead.
+    The norm is the **global** one, the norm of the whole model's gradient,
+    and so is the same on every rank (phase 7; see :func:`_global_grad_norm`).
+    When one rank holds the whole model (TP = PP = EP = 1), that is simply
+    this rank's norm, and the code is chapter 6's. The reduction order differs
+    from summing per-parameter norms, so the bucket version's clip coefficient
+    — and therefore the weights — will differ in the last bits. That is the one
+    place in this whole sequence where the result is not expected to match
+    ``serial`` to within reduction-order noise on the *gradients*, because the
+    difference lands on the update instead.
     """
     buckets = (
         grad_buckets_for_impl(model, impl, bucket_size_mb) if from_buckets else None
     )
-    if buckets is None:
-        return torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+    if _holds_whole_model():
+        if buckets is None:
+            return torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+        buckets.assert_owns_grads()
+        flats = [bucket.flat for bucket in buckets.buckets]
+        total_norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(flats)))
+        return _clip(flats, total_norm, max_norm)
 
-    buckets.assert_owns_grads()
-    flats = [bucket.flat for bucket in buckets.buckets]
-    total_norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(flats)))
+    # The tensors to rescale, and the ones each norm counts (no TP duplicates).
+    dense: list[torch.Tensor] = []
+    expert: list[torch.Tensor] = []
+    if buckets is None:
+        grads = []
+        for param in model.parameters():
+            if param.grad is None:
+                continue
+            grads.append(param.grad)
+            if _counts_toward_norm(param):
+                (expert if _reduced_over_expert_data_parallel(param) else dense).append(param.grad)
+    else:
+        buckets.assert_owns_grads()
+        grads = [bucket.flat for bucket in buckets.buckets]
+        for bucket in buckets.buckets:
+            counted = [v for p, v in zip(bucket.params, bucket.views) if _counts_toward_norm(p)]
+            target = expert if bucket.is_expert else dense
+            # A whole buffer where it can be, its counted views where it cannot.
+            target.extend([bucket.flat] if len(counted) == len(bucket.views) else counted)
+    return _clip(grads, _global_grad_norm(dense, expert, grads[0].device), max_norm)
+
+
+def _clip(grads: list[torch.Tensor], total_norm: torch.Tensor, max_norm: float) -> torch.Tensor:
     # Same shape as the stock implementation, clamp included: a gradient norm
     # under the threshold must be left alone, not scaled *up* toward it.
     clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
-    torch._foreach_mul_(flats, clip_coef)
+    torch._foreach_mul_(grads, clip_coef)
     return total_norm
+
+
+def _holds_whole_model() -> bool:
+    """One rank holds every parameter: its own norm is already the global one."""
+    if not mpu.model_parallel_is_initialized():
+        return True
+    return (
+        mpu.get_tensor_model_parallel_world_size()
+        * mpu.get_pipeline_model_parallel_world_size()
+        * mpu.get_expert_model_parallel_world_size()
+        == 1
+    )
+
+
+def _counts_toward_norm(param: torch.nn.Parameter) -> bool:
+    """Megatron's ``param_is_not_tensor_parallel_duplicate``.
+
+    A TP shard counts on every TP rank. Anything replicated across TP (the
+    embedding, LayerNorms, the router, row-parallel biases) holds the same
+    gradient on every TP rank after the sync, and counts on TP rank 0 only.
+    """
+    return getattr(param, "tensor_model_parallel", False) or mpu.get_tensor_model_parallel_rank() == 0
+
+
+def _squared_norm(tensors: list[torch.Tensor], device: torch.device) -> torch.Tensor:
+    if not tensors:
+        return torch.zeros((), dtype=torch.float32, device=device)
+    return torch.stack(torch._foreach_norm(tensors)).float().square().sum()
+
+
+def _global_grad_norm(
+    dense: list[torch.Tensor], expert: list[torch.Tensor], device: torch.device
+) -> torch.Tensor:
+    """Megatron's two-group norm: the same value on every rank.
+
+    After the sync, dense gradients are identical across DP, and a TP × PP
+    group holds exactly one copy of each, so the dense squared norm is summed
+    over TP × PP. Expert gradients are identical across EDP, and a TP × EP × PP
+    group holds one copy of every expert, so theirs is summed over that.
+    """
+    dense_sq = _squared_norm(dense, device)
+    dist.all_reduce(dense_sq, group=mpu.get_model_parallel_group())
+    if mpu.get_expert_model_parallel_world_size() == 1:
+        return dense_sq.sqrt()
+    expert_sq = _squared_norm(expert, device)
+    dist.all_reduce(expert_sq, group=mpu.get_expert_tensor_model_pipeline_parallel_group())
+    return (dense_sq + expert_sq).sqrt()
 
 
 def sync_gradients(

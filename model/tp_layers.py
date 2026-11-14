@@ -75,6 +75,11 @@ class ColumnParallelLinear(nn.Module):
             self.bias = nn.Parameter(torch.zeros(self.out_features_per_partition))
         else:
             self.register_parameter("bias", None)
+        # Megatron's marker for a TP shard; anything unmarked is replicated
+        # across TP, and the gradient norm counts it once (phase 7).
+        for shard in (self.weight, self.bias):
+            if shard is not None:
+                shard.tensor_model_parallel = True
 
         self.reset_parameters()
 
@@ -154,6 +159,13 @@ class RowParallelLinear(nn.Module):
             self.bias = nn.Parameter(torch.zeros(out_features))
         else:
             self.register_parameter("bias", None)
+        # The weight is a shard; the bias is replicated (added after the reduce).
+        self.weight.tensor_model_parallel = True
+        if self.bias is not None and self.sequence_parallel:
+            # Added after the reduce-scatter, to this rank's sequence shard
+            # only, so its gradient is partial and is summed over TP like a
+            # LayerNorm's (Megatron sets the same tag).
+            self.bias.sequence_parallel = True
 
         self.reset_parameters()
 
