@@ -193,8 +193,8 @@ def _mark_expert_params(module: nn.Module) -> None:
 
     Their gradients are reduced over the expert-data-parallel group instead
     of the data-parallel group (phase 6). Megatron tags them only when EP > 1;
-    here they are tagged whenever they are experts, which is equivalent since
-    EDP = DP at EP = 1.
+    here they are tagged whenever they are experts, and the gradient sync
+    looks at EP itself, since EDP = DP at EP = 1.
     """
     for param in module.parameters():
         param.allreduce = False

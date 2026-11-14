@@ -209,6 +209,42 @@ def _data_parallel_group() -> dist.ProcessGroup:
     return dist.group.WORLD
 
 
+def _expert_data_parallel_group() -> dist.ProcessGroup:
+    """The group expert gradients are summed over: EDP, which is DP at EP = 1."""
+    if mpu.model_parallel_is_initialized():
+        return mpu.get_expert_data_parallel_group()
+    return dist.group.WORLD
+
+
+def is_expert_param(param: torch.nn.Parameter) -> bool:
+    """Megatron's ``not param.allreduce``: the experts tag their parameters (phase 3)."""
+    return not getattr(param, "allreduce", True)
+
+
+def _reduced_over_expert_data_parallel(param: torch.nn.Parameter) -> bool:
+    """An expert parameter at EP > 1.
+
+    At EP = 1 the EDP group *is* the DP group, so experts are reduced together
+    with the dense gradients, in the same buckets as chapter 6. Megatron does
+    the same: it tags experts ``allreduce = False`` only when EP > 1.
+    """
+    return is_expert_param(param) and mpu.get_expert_model_parallel_world_size() > 1
+
+
+def _grad_sync_group(param: torch.nn.Parameter) -> dist.ProcessGroup:
+    """Where ``param``'s gradient is summed before being divided by the DP size.
+
+    A dense gradient covers this rank's micro-batch only, so it is summed over
+    all DP ranks. An expert gradient already covers every micro-batch in its EP
+    group, because the all-to-all brought those tokens here; it is summed over
+    the EDP ranks holding the same expert. Both are then divided by DP, not
+    EDP: either way the sum covers all DP micro-batches exactly once.
+    """
+    if _reduced_over_expert_data_parallel(param):
+        return _expert_data_parallel_group()
+    return _data_parallel_group()
+
+
 def _sync_gradients_serial(model: torch.nn.Module, **_options) -> None:
     """One all-reduce per gradient tensor — the reference implementation.
 
@@ -220,13 +256,12 @@ def _sync_gradients_serial(model: torch.nn.Module, **_options) -> None:
     for its whole duration. Faster impls attack those two separately; this one
     stays as the thing they are checked against.
     """
-    dp_group = _data_parallel_group()
     dp_size = get_data_parallel_world_size()
 
     for param in model.parameters():
         if param.grad is None:
             continue
-        dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=dp_group)
+        dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=_grad_sync_group(param))
         param.grad.div_(dp_size)
 
     if mpu.sequence_parallel_is_enabled():
@@ -312,24 +347,28 @@ def _sync_gradients_coalesced(model: torch.nn.Module, **_options) -> None:
     need flat buckets and autograd hooks respectively.
 
     Coalescing is per process group, so the sequence-parallel reduce over TP
-    gets its own block — the DP and TP collectives cannot share one.
+    gets its own block — the DP and TP collectives cannot share one — and so do
+    the expert gradients, which are reduced over EDP.
     """
     coalescing_manager = _coalescing_manager_or_none()
     if coalescing_manager is None:
         _sync_gradients_serial(model)
         return
 
-    dp_group = _data_parallel_group()
     dp_size = get_data_parallel_world_size()
 
-    # Materialize the list: the manager replays it after the block exits, so it
-    # must not be a generator, and an *empty* list would leave the manager with
-    # no work to wait on.
-    grads = [param.grad for param in model.parameters() if param.grad is not None]
-    if grads:
-        with coalescing_manager(group=dp_group, async_ops=False):
+    # Materialize the lists: the manager replays them after the block exits, so
+    # they must not be generators, and an *empty* list would leave the manager
+    # with no work to wait on.
+    params = [param for param in model.parameters() if param.grad is not None]
+    dense = [param.grad for param in params if not _reduced_over_expert_data_parallel(param)]
+    expert = [param.grad for param in params if _reduced_over_expert_data_parallel(param)]
+    for grads, group in ((dense, _data_parallel_group()), (expert, _expert_data_parallel_group())):
+        if not grads:
+            continue
+        with coalescing_manager(group=group, async_ops=False):
             for grad in grads:
-                dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=dp_group)
+                dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=group)
         torch._foreach_div_(grads, dp_size)
 
     _sync_sequence_parallel_grads(model)
@@ -349,6 +388,7 @@ class _GradBucket:
         names: list[str],
         params: list[torch.nn.Parameter],
         needs_tp_sum: bool = False,
+        is_expert: bool = False,
     ) -> None:
         self.names = names
         self.params = params
@@ -356,6 +396,9 @@ class _GradBucket:
         # gradients need a TP sum on top of the DP average. Kept as a property
         # of the bucket so the extra collective is one reduce over one buffer.
         self.needs_tp_sum = needs_tp_sum
+        # True for expert parameters at EP > 1, reduced over EDP instead of DP.
+        # A bucket is reduced over one group, so the two kinds never share one.
+        self.is_expert = is_expert
         numel = sum(param.numel() for param in params)
         first = params[0]
         self.flat = torch.zeros(numel, dtype=first.dtype, device=first.device)
@@ -379,6 +422,11 @@ class _GradBucket:
     @property
     def nbytes(self) -> int:
         return self.flat.numel() * self.flat.element_size()
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        """The group this bucket is summed over, before dividing by the DP size."""
+        return _expert_data_parallel_group() if self.is_expert else _data_parallel_group()
 
     def grads(self) -> list[torch.Tensor]:
         """This bucket's gradients, in bucket order."""
@@ -427,7 +475,6 @@ class GradientBuckets:
         # hook that fired under ``serial`` would launch a stray collective.
         self._hooks_registered = False
         self.overlap_enabled = False
-        self.dp_group: dist.ProcessGroup | None = None
 
         # Every gradient goes in a bucket, replicated LayerNorms included — they
         # need the same DP average as everything else. What they *also* need is
@@ -445,6 +492,8 @@ class GradientBuckets:
         # Grouped by (dtype, device) so a buffer is never asked to hold two
         # element types. Today every gradient here is fp32 on one device, but a
         # flat buffer that silently assumed so would be a nasty surprise later.
+        # And at EP > 1 by expert vs. dense, like Megatron's DDP buffers,
+        # because the two are reduced over different groups.
         sp_param_ids: set[int] = set()
         if mpu.sequence_parallel_is_enabled():
             sp_param_ids = {
@@ -456,13 +505,18 @@ class GradientBuckets:
         for name, param in reversed(list(model.named_parameters())):
             if not param.requires_grad:
                 continue
-            key = (param.dtype, param.device, id(param) in sp_param_ids)
+            key = (
+                param.dtype,
+                param.device,
+                id(param) in sp_param_ids,
+                _reduced_over_expert_data_parallel(param),
+            )
             names, params = groups.setdefault(key, ([], []))
             names.append(name)
             params.append(param)
 
         self.buckets: list[_GradBucket] = []
-        for (_dtype, _device, needs_tp_sum), (names, params) in groups.items():
+        for (_dtype, _device, needs_tp_sum, is_expert), (names, params) in groups.items():
             current_names: list[str] = []
             current_params: list[torch.nn.Parameter] = []
             current_bytes = 0
@@ -473,7 +527,7 @@ class GradientBuckets:
                 # splitting a gradient buys nothing and complicates the views.
                 if current_params and current_bytes + param_bytes > cap_bytes:
                     self.buckets.append(
-                        _GradBucket(current_names, current_params, needs_tp_sum)
+                        _GradBucket(current_names, current_params, needs_tp_sum, is_expert)
                     )
                     current_names, current_params, current_bytes = [], [], 0
                 current_names.append(name)
@@ -481,7 +535,7 @@ class GradientBuckets:
                 current_bytes += param_bytes
             if current_params:
                 self.buckets.append(
-                    _GradBucket(current_names, current_params, needs_tp_sum)
+                    _GradBucket(current_names, current_params, needs_tp_sum, is_expert)
                 )
 
     @property
@@ -503,6 +557,14 @@ class GradientBuckets:
             msg += (
                 f"; {len(tp_buckets)} of them hold the {tensors} replicated "
                 f"tensors needing a TP sum ({kib:.1f} KiB)"
+            )
+        expert_buckets = [bucket for bucket in self.buckets if bucket.is_expert]
+        if expert_buckets:
+            tensors = sum(len(bucket.params) for bucket in expert_buckets)
+            mib = sum(bucket.nbytes for bucket in expert_buckets) / 1024**2
+            msg += (
+                f"; {len(expert_buckets)} of them hold the {tensors} expert tensors "
+                f"reduced over EDP ({mib:.1f} MiB)"
             )
         return msg
 
@@ -531,20 +593,24 @@ class GradientBuckets:
                 for flat in flats:
                     dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=tp_group)
 
-    def _all_reduce_flats(self, dp_group: dist.ProcessGroup, dp_size: int) -> None:
-        """One all-reduce per buffer, batched into a single group, then average."""
-        flats = [bucket.flat for bucket in self.buckets]
+    def _all_reduce_flats(self, dp_size: int) -> None:
+        """One all-reduce per buffer, batched per group (dense, expert), then average."""
         coalescing_manager = _coalescing_manager_or_none()
-        if coalescing_manager is None:
-            for flat in flats:
-                dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group)
-        else:
-            with coalescing_manager(group=dp_group, async_ops=False):
-                for flat in flats:
-                    dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=dp_group)
-        torch._foreach_div_(flats, dp_size)
+        for is_expert in (False, True):
+            buckets = [bucket for bucket in self.buckets if bucket.is_expert == is_expert]
+            if not buckets:
+                continue
+            group = buckets[0].group
+            if coalescing_manager is None:
+                for bucket in buckets:
+                    dist.all_reduce(bucket.flat, op=dist.ReduceOp.SUM, group=group)
+            else:
+                with coalescing_manager(group=group, async_ops=False):
+                    for bucket in buckets:
+                        dist.all_reduce(bucket.flat, op=dist.ReduceOp.SUM, group=group)
+        torch._foreach_div_([bucket.flat for bucket in self.buckets], dp_size)
 
-    def all_reduce_copying(self, dp_group: dist.ProcessGroup, dp_size: int) -> None:
+    def all_reduce_copying(self, dp_size: int) -> None:
         """Pack, reduce, average, unpack — for impls that do not own ``param.grad``."""
         # Validate every bucket before touching the wire: a RuntimeError raised
         # between two collectives would leave the other ranks waiting.
@@ -553,15 +619,15 @@ class GradientBuckets:
         for bucket, bucket_grads in zip(self.buckets, grads):
             torch._foreach_copy_(bucket.views, bucket_grads)
 
-        self._all_reduce_flats(dp_group, dp_size)
+        self._all_reduce_flats(dp_size)
 
         for bucket, bucket_grads in zip(self.buckets, grads):
             torch._foreach_copy_(bucket_grads, bucket.views)
 
-    def all_reduce_in_place(self, dp_group: dist.ProcessGroup, dp_size: int) -> None:
+    def all_reduce_in_place(self, dp_size: int) -> None:
         """Reduce the buffers autograd already accumulated into."""
         self.assert_owns_grads()
-        self._all_reduce_flats(dp_group, dp_size)
+        self._all_reduce_flats(dp_size)
 
     # ---------------------------------------------------------------- #
     # Overlap: fire each bucket from an autograd hook during backward
@@ -580,10 +646,13 @@ class GradientBuckets:
                 # compute) stream and waits on it, so the reduce cannot start
                 # early. Nothing may touch bucket.flat between here and wait(),
                 # which is why the averaging happens in finish_overlapped().
+                # Dense and expert buckets fire on different communicators;
+                # every rank fires them in the same order, so they cannot
+                # deadlock against each other.
                 bucket.work = dist.all_reduce(
                     bucket.flat,
                     op=dist.ReduceOp.SUM,
-                    group=self.dp_group,
+                    group=bucket.group,
                     async_op=True,
                 )
 
@@ -598,9 +667,8 @@ class GradientBuckets:
                 param.register_post_accumulate_grad_hook(hook)
         self._hooks_registered = True
 
-    def arm_overlap(self, dp_group: dist.ProcessGroup) -> None:
+    def arm_overlap(self) -> None:
         """Let the hooks fire during the next backward."""
-        self.dp_group = dp_group
         self._ensure_hooks()
         self.overlap_enabled = True
 
@@ -681,7 +749,7 @@ class GradientBuckets:
             bucket.work = None
         self.overlap_enabled = False
         if overlap:
-            self.arm_overlap(_data_parallel_group())
+            self.arm_overlap()
 
     def assert_owns_grads(self) -> None:
         """Verify autograd really did accumulate into the buckets.
@@ -740,7 +808,7 @@ def _sync_gradients_bucketed(
     the extra gradient-sized allocation this impl holds.
     """
     buckets = _get_grad_buckets(model, bucket_size_mb)
-    buckets.all_reduce_copying(_data_parallel_group(), get_data_parallel_world_size())
+    buckets.all_reduce_copying(get_data_parallel_world_size())
     _sync_sequence_parallel_grads(model)
 
 
@@ -772,7 +840,7 @@ def _sync_gradients_bucketed_views(
     once backward had finished.
     """
     buckets = _get_grad_buckets(model, bucket_size_mb)
-    buckets.all_reduce_in_place(_data_parallel_group(), get_data_parallel_world_size())
+    buckets.all_reduce_in_place(get_data_parallel_world_size())
     _sync_sequence_parallel_grads(model)
 
 
@@ -981,6 +1049,9 @@ def sync_gradients(
     bucket_size_mb: int = DEFAULT_GRAD_BUCKET_SIZE_MB,
 ) -> None:
     """Average grads across DP; sum replicated-weight grads across TP when using SP.
+
+    Expert gradients are summed over EDP instead of DP, and still divided by
+    the DP size (see :func:`_grad_sync_group`).
 
     ``impl`` (one of :data:`GRAD_SYNC_IMPLS`) picks *how* the collectives are
     issued. The arithmetic is the same for every choice — only the number, size

@@ -44,7 +44,7 @@ work is split into phases that each end in something testable.
 | 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | ✅ done |
 | 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | ✅ done |
 | 5 | The all-to-all token dispatcher, wired into the MoE layer | ✅ done |
-| 6 | Gradient sync: expert gradients over the expert-data-parallel group | will be implemented and updated |
+| 6 | Gradient sync: expert gradients over the expert-data-parallel group | ✅ done |
 | 7 | Global gradient norm and clipping | will be implemented and updated |
 | 8 | Startup verification, checkpointing and logging | will be implemented and updated |
 | 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | will be implemented and updated |
@@ -816,9 +816,122 @@ expert-data-parallel group, but divided by the full DP size.
 
 ## Phase 6 — Gradient sync
 
-Will be implemented and updated. Scope: dense gradients averaged over DP,
-expert gradients summed over EDP and divided by DP, in all six
-`--grad-sync-impl` variants.
+After backward, chapter 6 averages every gradient over DP. Under EP that is
+wrong for the experts, in two ways, and
+[`train/distributed.py`](train/distributed.py) now treats them separately, in
+all six `--grad-sync-impl` variants.
+
+### Which group, and what to divide by
+
+The training loss is the mean of the DP ranks' micro-batch losses, so every
+gradient must end up as `(1 / DP) · Σ over all DP micro-batches`.
+
+* A **dense** gradient covers only this rank's micro-batch. It is summed over
+  DP and divided by DP, as before.
+* An **expert** gradient already covers every micro-batch in its EP group:
+  the all-to-all brought those tokens here, and its backward brought their
+  gradients back (phase 5). The other EP ranks hold *different* experts, so
+  summing over DP would add unrelated experts together. It is summed over
+  **EDP**, the ranks holding the same expert, and then divided by **DP**, not
+  EDP. EP × EDP = DP, so the sum covers all DP micro-batches exactly once.
+
+With TP = 1, EP = 2 on 4 GPUs (DP = 4, EDP = 2), rank 0 holds experts 0–3 and
+already has the gradient from micro-batches 0 and 1; rank 2 has the same
+experts' gradient from micro-batches 2 and 3:
+
+| Parameter | Summed over | Divided by | Covers |
+|---|---|---|---|
+| attention, LayerNorm, router | DP {0, 1, 2, 3} | 4 | micro-batches 0–3 |
+| E0–E3 | EDP {0, 2} | **4, not 2** | micro-batches 0–3 |
+
+Dividing by EDP would make expert gradients EP times too large.
+
+Which parameters are experts is read off the tag phase 3 put on them,
+Megatron's `param.allreduce = False`:
+
+```python
+def _grad_sync_group(param):
+    if is_expert_param(param) and mpu.get_expert_model_parallel_world_size() > 1:
+        return _expert_data_parallel_group()
+    return _data_parallel_group()
+```
+
+At EP = 1 the EDP group *is* the DP group, so experts stay with the dense
+gradients, exactly as in chapter 6 (Megatron likewise tags them only at
+EP > 1). This matters more than it looks: putting them in their own messages
+changes how NCCL chunks the reduction, and the gradients would move by ~2e-7.
+As it is, every impl at EP = 1 gives bit-identical gradients to the phase 5
+commit.
+
+### In each impl
+
+* `serial` picks the group per parameter.
+* `coalesced` issues two coalesced blocks, dense over DP and expert over EDP,
+  since a block is per group.
+* The bucketed impls (`bucketed`, `bucketed-views`, `overlapped`, `fused`) add
+  "expert" to the bucket key, next to dtype and the TP-sum flag, so a bucket is
+  all-dense or all-expert, and each bucket knows its group. In the overlapped
+  impls, dense and expert buckets fire from backward hooks on two different
+  NCCL communicators. Every rank fires them in the same order, so they cannot
+  deadlock against each other.
+
+The bucket summary at startup now shows the split. At TP = 2, EP = 2:
+
+```
+[grad-sync] bucketed: 36 gradient tensors -> 3 buckets, 0.5 MiB (cap 25 MiB, largest 0.3 MiB); 1 of them hold the 12 replicated tensors needing a TP sum (6.5 KiB); 1 of them hold the 6 expert tensors reduced over EDP (0.3 MiB)
+```
+
+The TP sum of `sequence_parallel`-tagged gradients (LayerNorms and, since
+phase 4, the router) is unchanged and still runs after the DP reduce. Expert
+gradients never need it: the experts' TP communication is the dispatcher's
+(phase 3).
+
+### Not yet
+
+Two more things have to change before a real run at EP > 1. The gradient-norm
+clipping is still per rank, and ranks holding different experts would clip by
+different factors (phase 7). The startup check still expects every parameter
+to be identical across DP, which experts are not (phase 8).
+
+### Checking it yourself
+
+[`tools/check_grad_sync.py`](tools/check_grad_sync.py) runs one forward and
+backward of a whole 2-layer MoE Transformer and syncs the gradients:
+* the **reference** is chapter 6: EP = 1, the all-gather dispatcher, `serial`;
+* **under test** is EP = N, the all-to-all dispatcher, and each
+  `--grad-sync-impl` in turn.
+
+Both are built from the same seed and each DP rank trains on the same
+micro-batch in both. After the sync, every gradient must equal the
+reference's: a dense parameter by name, an expert by its slice of the
+reference's experts. This one comparison covers the dispatcher's backward
+(phase 5), the router's TP sum (phase 4) and the EDP sum and DP division
+(this phase). Both expert implementations run, in fp32 with TF32 off.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_grad_sync \
+    --tensor-model-parallel-size 1 --expert-model-parallel-size 2
+```
+
+```
+world=4 tp=1 ep=2 dp=4 edp=2
+
+rank 0 [ok] sequential serial         54 grads (24 expert) match EP = 1  (max rel err 7.1e-07 in blocks.0.mlp.router.weight)
+rank 0 [ok] sequential coalesced      54 grads (24 expert) match EP = 1  (max rel err 7.1e-07 in blocks.0.mlp.router.weight)
+...
+rank 0 [ok] grouped    overlapped     36 grads (6 expert) match EP = 1  (max rel err 7.1e-07 in blocks.0.mlp.router.weight)
+rank 0 [ok] grouped    fused          36 grads (6 expert) match EP = 1  (max rel err 7.1e-07 in blocks.0.mlp.router.weight)
+...
+
+PASS
+```
+
+It passes on 4 GPUs at TP×EP = 1×2, 2×2, 1×4, 2×1, 4×1 and 1×1, with the
+largest error 1.3e-6. Two mutants:
+* expert gradients reduced over DP instead of EDP (the phase 5 behaviour):
+  all 48 checks fail, by 140% to 970%;
+* expert gradients divided by EDP instead of DP, in `serial` only: exactly the
+  `serial` checks fail, by 100%, i.e. the gradients are EP = 2 times too large.
 
 ## Phase 7 — Global gradient norm and clipping
 
