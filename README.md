@@ -46,7 +46,7 @@ work is split into phases that each end in something testable.
 | 5 | The all-to-all token dispatcher, wired into the MoE layer | ✅ done |
 | 6 | Gradient sync: expert gradients over the expert-data-parallel group | ✅ done |
 | 7 | Global gradient norm and clipping | ✅ done |
-| 8 | Startup verification, checkpointing and logging | will be implemented and updated |
+| 8 | Startup verification, checkpointing and logging | ✅ done |
 | 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | will be implemented and updated |
 | 10 | Drop-and-pad (fixed expert capacity) and CUDA graphs | will be implemented and updated |
 
@@ -1060,9 +1060,244 @@ span, and phase 9 runs pipeline + EP end to end.
 
 ## Phase 8 — Verification, checkpointing and logging
 
-Will be implemented and updated. Scope: the startup consistency check compares
-expert parameters over EDP instead of DP; checkpoints are written by every
-rank that holds a distinct expert slice.
+Two pieces of chapter 6 still assumed "all DP replicas are identical":
+* the startup check that every DP rank built the same model;
+* checkpointing, where only DP rank 0 writes.
+
+Under EP both are wrong. The DP ranks of an EP group hold different experts,
+so the check would fail on the first run, and DP rank 0's file would hold
+only its own experts.
+
+### Where each parameter lives, and the consistency check
+
+`verify_parameter_consistency` in [`train/distributed.py`](train/distributed.py)
+replaces `verify_initial_parameter_consistency`. Each check broadcasts the
+group's first rank's copy and compares bit for bit:
+
+| Parameters | Must be identical across |
+|---|---|
+| dense (attention, embedding, LayerNorms, router, LM head) | DP |
+| experts, when EP > 1 | EDP |
+| anything not tagged `tensor_model_parallel` (the replicas) | TP |
+
+At EP = 1 the experts are checked with the dense part, across DP, as they are
+synced with it. The replica check across TP uses the tags from phase 7.
+
+#### Every parameter, module by module
+
+The three lists are built from two tags:
+
+```python
+expert   = [(n, p) for n, p in params if _reduced_over_expert_data_parallel(p)]
+dense    = [(n, p) for n, p in params if not _reduced_over_expert_data_parallel(p)]
+replicas = [(n, p) for n, p in params if not getattr(p, "tensor_model_parallel", False)]
+```
+
+`dense` and `expert` *partition* the parameters, by which data-parallel group
+holds identical copies. `replicas` cuts across both: every parameter that is
+not a TP shard. So each parameter is in exactly one of `dense` / `expert`, and
+may also be in `replicas`.
+* **`expert`**: tagged `allreduce=False` (`_mark_expert_params`) **and**
+  EP > 1. At EP = 1 the experts fall into `dense`.
+* **`dense`**: everything else.
+* **`replicas`**: anything without `tensor_model_parallel = True`. That tag is
+  set on `ColumnParallelLinear`'s weight and bias, `RowParallelLinear`'s
+  weight, and the grouped experts' `fc1_weight`, `fc1_bias`, `fc2_weight`.
+
+The tables below go top to bottom through an MoE model in the main EP
+configuration: TP > 1 with SP, EP > 1, the all-to-all dispatcher. The
+*Backward* column says how each parameter's local gradient is formed, and
+whether it also needs a sum over TP. That TP sum (phase 4 / chapter 6) is for
+`parameters_for_sequence_parallel_allreduce()`: every
+`SequenceParallelLayerNorm`, and anything tagged `sequence_parallel`.
+
+Two steps apply to every row after backward and are not repeated:
+* **DP sync (phase 6):** dense gradients are summed over DP, ÷ DP. Expert
+  gradients are summed over EDP, ÷ DP; the all-to-all already brought in the
+  tokens of every EP rank, so the sum covers every micro-batch exactly once.
+* **Gradient norm (phase 7):** TP shards count on every TP rank, replicas on TP
+  rank 0 only. The dense squared norm is summed over TP × PP, the expert one
+  over TP × EP × PP.
+
+**Embedding (first pipeline stage)**
+
+| Parameter | dense / expert | replica? | Backward |
+|---|---|---|---|
+| `token_embedding.weight` | dense | yes | The embedding runs on the full sequence on every TP rank and is then split by `scatter_to_sequence_parallel_region`. That split's backward is an all-gather, so every TP rank gets the full output gradient and computes an identical, complete embedding gradient. No TP sum. It is not tied to the LM head, so there is no cross-stage embedding all-reduce. |
+
+Rotary embeddings have no parameters.
+
+**Each transformer block: attention half**
+
+| Parameter | dense / expert | replica? | Backward |
+|---|---|---|---|
+| `norm1.weight`, `.bias` | dense | yes | Runs on this rank's sequence shard, so the gradient is partial. Summed over TP (a `SequenceParallelLayerNorm`). |
+| `attn.q_proj/k_proj/v_proj.weight`, `.bias` | dense | no, TP shard | Attention all-gathers the sequence first; that all-gather's backward is a reduce-scatter of the input gradient. Each rank's weight shard sees all tokens, so its gradient is complete. No TP sum. |
+| `attn.out_proj.weight` | dense | no, TP shard | Its forward reduce-scatter has an all-gather backward, so the full output gradient reaches every rank. The shard gradient is complete. No TP sum. |
+| `attn.out_proj.bias` | dense | yes | Added after the reduce-scatter, to this rank's sequence shard only, so partial. Tagged `sequence_parallel` and summed over TP (the phase 7 fix). |
+| `norm2.weight`, `.bias` | dense | yes | As `norm1`: partial, summed over TP. |
+
+**Each block: MoE half (`mlp` is an `MoELayer`)**
+
+| Parameter | dense / expert | replica? | Backward |
+|---|---|---|---|
+| `mlp.router.weight` | dense | yes | With all-to-all and TP > 1 the router scores only this rank's sequence shard. Its logits gradient, and the aux / z-loss gradients, cover that shard only, so the weight gradient is partial. Tagged `sequence_parallel` and summed over TP (phase 4). |
+| sequential `local_experts.{i}.fc1.weight`, `.bias` | expert | no, TP shard | The dispatcher gathers tokens over TP × EP (all-to-all, then TP all-gather). Every TP rank's expert sees every token routed to it from the whole TP × EP group, so the shard gradient is complete. No TP sum. The expert skips its own TP collective (`explicit_expert_comm`). In backward, the dispatcher's TP all-gather becomes a reduce-scatter that sums the partial input gradients. |
+| sequential `local_experts.{i}.fc2.weight` | expert | no, TP shard | Its output is a partial sum handed to the combine. The combine's reduce-scatter and all-to-all become an all-gather and a reverse all-to-all in backward, so the full output gradient, already multiplied by the router probability, reaches the expert. The shard gradient is complete. |
+| sequential `local_experts.{i}.fc2.bias` | expert | yes | Absent on this path: a bias cannot be added to a partial sum without counting it TP times. |
+| grouped `fc1_weight`, `fc1_bias`, `fc2_weight` | expert | no, TP shard | As the sequential experts, stacked. `fc1_bias`'s gradient is a per-expert segment sum (`_SegmentBroadcast`). |
+| grouped `fc2_bias` | expert | yes | `None` on this path. |
+
+The token dispatcher has no parameters.
+
+**A non-MoE block** (when `moe_layer_freq > 1`, `mlp` is the plain `MLP`)
+
+| Parameter | dense / expert | replica? | Backward |
+|---|---|---|---|
+| `mlp.fc1.weight`, `.bias` | dense | no, TP shard | As `q_proj`: the sequence is all-gathered first, so the gradient is complete. |
+| `mlp.fc2.weight` | dense | no, TP shard | As `out_proj.weight`. |
+| `mlp.fc2.bias` | dense | yes | As `out_proj.bias`: partial, tagged `sequence_parallel`, summed over TP. |
+
+**Output (last pipeline stage)**
+
+| Parameter | dense / expert | replica? | Backward |
+|---|---|---|---|
+| `final_norm.weight`, `.bias` | dense | yes | Runs on the sequence shard, so partial. Summed over TP. |
+| `lm_head.weight` (column-parallel over vocab, no bias) | dense | no, TP shard | The output is gathered over TP (`gather_output=True`); in backward that becomes a split, so each rank gets the gradient for its vocab slice. Its input was all-gathered from the sequence shards, so the input's backward is a reduce-scatter. The shard gradient is complete. |
+
+In other configurations:
+* **TP > 1 without SP:** nothing is partial across TP. Norms, biases and the
+  router see the full sequence, their gradients are already identical on
+  every TP rank, and nothing gets the TP sum. The column-parallel layers'
+  `copy_to_tensor_model_parallel_region` all-reduces the input gradient
+  instead.
+* **All-gather dispatcher (chapter 6, EP = 1):** the MoE layer gathers the
+  full sequence before the router, so the router's gradient is identical
+  across TP and it is not tagged. The experts do their own TP collectives
+  (all-reduce after `fc2`, input-gradient all-reduce for `fc1`). `fc2.bias`
+  exists, is added after that all-reduce, and its gradient is identical
+  across TP.
+* **EP = 1:** expert parameters are synced and normed with the dense ones,
+  over DP.
+* **TP = 1:** the TP sum and the TP-rank-0 rule are no-ops. Only the DP / EDP
+  sync and the global norm remain.
+
+Some parameters are checked twice. A LayerNorm weight, for example, is in
+`dense` and `replicas`, so it is compared across both DP and TP. On the
+all-to-all path every expert parameter is a TP shard, so the experts are
+compared only across EDP.
+
+#### At startup and at the end
+
+The trainer now runs the check twice. At startup it catches a seeding bug, as
+before. After the last step (`when="final"`) it catches the other way to break
+the invariant: replicas that started identical and drifted apart because a
+gradient was synced over the wrong group, or the ranks clipped by different
+factors. That is Megatron's `check_param_hashes_across_dp_replicas`. Both
+checks are cheap next to a training run: one broadcast per parameter.
+
+Every rank checks everything, and the verdict is agreed with one all-reduce
+over the world. A mismatch raises on every rank at once, instead of the rank
+that found it raising while the others wait in their next broadcast. The
+error names the parameter and the axis, e.g.
+`'blocks.0.mlp.experts.fc1_weight' across EDP (src 1, max|delta|=1.000e-03)`.
+On success rank 0 prints what it compared, e.g.
+`[verify] initial params identical: N dense across DP (2), M expert across EDP (2)`.
+
+### Checkpoints: one file per distinct shard
+
+A rank's `state_dict()` is its `(pp, tp, ep)` block of the model. Two ranks
+hold the same block exactly when they are in the same EDP group, so the first
+rank of each EDP group writes (`_writes_checkpoint` in
+[`train/trainer.py`](train/trainer.py)). At EP = 1, EDP = DP and that is
+chapter 6's rule. At EP = 2 on 4 GPUs (TP = 1), ranks 0 and 1 write instead of
+rank 0 alone.
+
+Files are named as Megatron names its own: `_ep{e}` is added only when EP > 1,
+so EP = 1 runs keep chapter 6's names.
+
+| Layout (4 GPUs) | Writers | Files |
+|---|---|---|
+| TP = 2, EP = 1 | ranks 0, 1 | `final_pp0_tp0.pt`, `final_pp0_tp1.pt` |
+| TP = 1, EP = 2 | ranks 0, 1 | `final_pp0_tp0_ep0.pt`, `final_pp0_tp0_ep1.pt` |
+| TP = 2, EP = 2 | ranks 0–3 | `final_pp0_tp{0,1}_ep{0,1}.pt` |
+
+Each file also records `ep_rank`, `ep_size` and `local_experts`, the
+`(start, stop)` range of global expert ids it holds. Its keys use *local*
+indices: `local_experts.0` on EP rank 1 is global expert 4 when there are 8
+experts and EP = 2. The grouped experts' stacked weights are this rank's rows.
+Like Megatron's non-distributed checkpoints, each EP rank's file also carries
+a copy of the dense parameters.
+
+### Logging
+
+The throughput line and the save messages count EP:
+
+```
+... tok/s (global, 4 DP × 1 TP = 4 ranks, EP 2)
+  saved 2 model shard(s) at step 500
+```
+
+The shard count is TP × PP × EP, the number of files written per save.
+
+### Checking it yourself
+
+[`tools/check_checkpoint.py`](tools/check_checkpoint.py) trains the same model
+twice for two steps of SGD with the fused gradient sync and clipping (max
+norm 0.5, which clips). One run is at EP = 1 and one at EP = N, with the same
+seed and data. Both save with the trainer's own helpers, for sequential and
+grouped experts. It checks:
+* the final consistency check passes;
+* the experts really do differ across the EP group, so the pass is not
+  vacuous;
+* when one rank's copy of a dense parameter (DP), an expert parameter (EDP) or
+  a replicated parameter (TP) is nudged by 1e-3, every rank raises, and the
+  error names that parameter and axis;
+* exactly the ranks with EDP rank 0 wrote, with the expected file names and
+  EP metadata;
+* the EP shards, reassembled by global expert id, equal the EP = 1
+  checkpoint, and the dense parameters are identical in every EP shard.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_checkpoint \
+    --tensor-model-parallel-size 1 --expert-model-parallel-size 2
+```
+
+```
+world=4 tp=1 ep=2 dp=4 edp=2
+...
+rank 0 [ok] grouped    EP=2 final consistency check passes
+rank 0 [ok] grouped    EP=2 experts differ across the EP group
+rank 0 [ok] grouped    EP=2 nudged blocks.0.attn.q_proj.weight caught across DP on every rank
+rank 0 [ok] grouped    EP=2 nudged blocks.0.mlp.experts.fc1_weight caught across EDP on every rank
+rank 0 [ok] grouped    EP=2 writers are ranks [0, 1]  (expected [0, 1])
+rank 0 [ok] grouped    EP=1 files ['final_pp0_tp0.pt']
+rank 0 [ok] grouped    EP=2 files ['final_pp0_tp0_ep0.pt', 'final_pp0_tp0_ep1.pt']
+rank 0 [ok] grouped    tp0: EP metadata and expert ranges  [(0, 4), (4, 8)]
+rank 0 [ok] grouped    tp0: 2 EP shards reassemble to the EP = 1 checkpoint  (36 tensors, max rel err 4.1e-07)
+...
+
+PASS
+```
+
+It passes on 4 GPUs at TP×EP = 1×2, 2×2 and 1×4. The reassembled shards match
+EP = 1 within 4.8e-7: two SGD steps on gradients that agree to about 1e-6
+(phase 6).
+
+Seven mutants are each caught:
+* experts checked across DP: the final check fails on a correct run;
+* the EDP check skipped: the nudged expert goes unnoticed;
+* the verdict kept local: the ranks that found nothing don't raise;
+* only DP rank 0 writes (chapter 6's rule): EP rank 1's experts are missing;
+* no `_ep` suffix: both EP ranks write the same file;
+* the expert norm summed over TP × PP (phase 7's bug): the final check
+  fails, because the EP ranks clipped by different factors, and the
+  embedding differs between EP shards;
+* expert gradients synced over DP (phase 6's bug): the final check fails,
+  and the reassembly is 19% off EP = 1.
+
+Not covered here: PP. Its stages only add a `_pp{p}` index and a smaller
+parameter list per check. Phase 9 runs pipeline + EP end to end.
 
 ## Phase 9 — End-to-end runs
 

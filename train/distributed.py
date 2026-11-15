@@ -91,6 +91,13 @@ def get_data_parallel_world_size() -> int:
     return get_world_size()
 
 
+def get_expert_data_parallel_rank() -> int:
+    """This rank's index among the ranks holding the same experts (DP at EP = 1)."""
+    if mpu.model_parallel_is_initialized():
+        return mpu.get_expert_data_parallel_rank()
+    return get_rank()
+
+
 def get_pipeline_model_parallel_world_size() -> int:
     if mpu.model_parallel_is_initialized():
         return mpu.get_pipeline_model_parallel_world_size()
@@ -113,7 +120,7 @@ def all_reduce_mean(tensor: torch.Tensor, group: dist.ProcessGroup | None = None
     return tensor
 
 
-def verify_initial_parameter_consistency(model: torch.nn.Module) -> None:
+def verify_parameter_consistency(model: torch.nn.Module, *, when: str = "initial") -> None:
     """Assert that params which *must* match across ranks actually do.
 
     Because :func:`model.random.model_parallel_manual_seed` seeds the RNG streams
@@ -124,82 +131,83 @@ def verify_initial_parameter_consistency(model: torch.nn.Module) -> None:
     *repair* the weights with a broadcast, this function *verifies* that contract —
     a mismatch means a real seeding/init bug, so we raise instead of masking it.
 
-    Two invariants are checked, each by broadcasting the group source's copy into a
-    scratch tensor and comparing bit-for-bit against the local param:
+    Run again after training (``when="final"``), the same contract catches the
+    other way to break it: replicas that started identical and drifted apart,
+    because some gradient was synced over the wrong group, or the ranks clipped
+    by different factors. That is Megatron's
+    ``check_param_hashes_across_dp_replicas``.
 
-      1. **DP** — *every* param is identical across the data-parallel group (the
-         standard DDP invariant; this includes sharded weights, which must agree
-         across replicas at the same TP rank).
-      2. **TP** — the *replicated* params (token embedding, LayerNorms,
-         row-parallel biases) are identical across the tensor-parallel group. The
-         column-/row-parallel *shards* are expected to differ and are skipped.
+    Three invariants are checked, each by broadcasting the group source's copy
+    into a scratch tensor and comparing bit-for-bit against the local param:
+
+      1. **DP** — every dense param is identical across the data-parallel group
+         (the standard DDP invariant; this includes sharded weights, which must
+         agree across replicas at the same TP rank).
+      2. **EDP** — with EP > 1, every expert param is identical across the
+         expert-data-parallel group instead. Across DP they are different
+         experts.
+      3. **TP** — the *replicated* params (token embedding, LayerNorms, router,
+         row-parallel biases, the experts' fc2 bias) are identical across the
+         tensor-parallel group. The shards, tagged ``tensor_model_parallel``,
+         are expected to differ and are skipped.
+
+    Every rank checks everything and the verdict is agreed with one all-reduce,
+    so a mismatch raises on every rank rather than leaving the others waiting
+    in their next broadcast.
     """
     if not (dist.is_available() and dist.is_initialized()):
         return
 
-    from model.tp_layers import ColumnParallelLinear, RowParallelLinear
-
-    rank = dist.get_rank()
-    mp_ready = mpu.model_parallel_is_initialized()
-
-    def _assert_matches_src(param, name, src, group, axis):
-        """Broadcast ``src``'s copy of ``param`` and assert this rank equals it."""
-        ref = param.data.clone()
-        dist.broadcast(ref, src=src, group=group)
-        if not torch.equal(param.data, ref):
-            max_diff = (param.data.float() - ref.float()).abs().max().item()
-            raise RuntimeError(
-                f"[verify] parameter '{name}' differs across the {axis} group "
-                f"(rank {rank}, src {src}, max|delta|={max_diff:.3e}). Initialization "
-                f"is not consistent — check model_parallel_manual_seed() / seeding order."
-            )
-
-    # --- 1. DP: every param identical across data-parallel replicas ---------- #
+    params = list(model.named_parameters())
+    expert = [(n, p) for n, p in params if _reduced_over_expert_data_parallel(p)]
+    dense = [(n, p) for n, p in params if not _reduced_over_expert_data_parallel(p)]
+    replicas = [(n, p) for n, p in params if not getattr(p, "tensor_model_parallel", False)]
     dp_size = get_data_parallel_world_size()
-    if dp_size > 1:
-        if mp_ready:
-            dp_group = mpu.get_data_parallel_group()
-            tp_size = mpu.get_tensor_model_parallel_world_size()
-            # DP-group members are strided by tp_size; its first rank is:
-            dp_src = rank - mpu.get_data_parallel_rank() * tp_size
-        else:
-            # Pure data parallelism (mpu never initialized): the DP group is the
-            # whole world and rank 0 is its source.
-            dp_group = dist.group.WORLD
-            dp_src = 0
-        for name, param in model.named_parameters():
-            _assert_matches_src(param, name, dp_src, dp_group, "DP")
-        if is_main_process():
-            print(f"[verify] initial params identical across the DP group (size {dp_size})", flush=True)
+    edp_size = mpu.get_expert_data_parallel_world_size() if expert else 1
+    tp_size = mpu.get_tensor_model_parallel_world_size()
 
-    # --- 2. TP: replicated params identical across the tensor-parallel group -- #
-    if mp_ready and mpu.get_tensor_model_parallel_world_size() > 1:
-        tp_group = mpu.get_tensor_model_parallel_group()
-        # TP ranks are consecutive, so the group's first rank is:
-        tp_src = rank - mpu.get_tensor_model_parallel_rank()
-        checked = 0
-        for module_name, module in model.named_modules():
-            if isinstance(module, ColumnParallelLinear):
-                continue  # weight + bias are sharded along the output dim
-            if isinstance(module, RowParallelLinear):
-                if module.bias is not None:  # weight is sharded; the bias is replicated
-                    _assert_matches_src(module.bias, f"{module_name}.bias", tp_src, tp_group, "TP")
-                    checked += 1
-                continue
-            # Everything else holds only replicated params (embedding, LayerNorm,
-            # ...); recurse=False so each param is checked once.
-            for pname, param in module.named_parameters(recurse=False):
-                # A module can hold both kinds at once — GroupedExperts stacks
-                # column-parallel, row-parallel, and replicated tensors side by
-                # side — so shards flag themselves instead of being inferred
-                # from the module type. They are meant to differ across TP.
-                if getattr(param, "tensor_model_parallel", False):
-                    continue
-                name = f"{module_name}.{pname}" if module_name else pname
-                _assert_matches_src(param, name, tp_src, tp_group, "TP")
-                checked += 1
-        if is_main_process():
-            print(f"[verify] {checked} replicated params identical across the TP group", flush=True)
+    mismatches: list[str] = []
+
+    def check(named_params, group, axis):
+        src = dist.get_process_group_ranks(group)[0]
+        for name, param in named_params:
+            ref = param.data.clone()
+            dist.broadcast(ref, src=src, group=group)
+            if not torch.equal(param.data, ref):
+                max_diff = (param.data.float() - ref.float()).abs().max().item()
+                mismatches.append(f"'{name}' across {axis} (src {src}, max|delta|={max_diff:.3e})")
+
+    if dp_size > 1:
+        check(dense, _data_parallel_group(), "DP")
+    if edp_size > 1:
+        check(expert, _expert_data_parallel_group(), "EDP")
+    if tp_size > 1:
+        check(replicas, mpu.get_tensor_model_parallel_group(), "TP")
+
+    failed = torch.tensor([len(mismatches)], device=params[0][1].device)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if failed.item():
+        cause = (
+            "Initialization is not consistent — check model_parallel_manual_seed() / seeding order."
+            if when == "initial"
+            else "Replicas drifted apart during training — a gradient sync or clipping bug."
+        )
+        found = "; ".join(mismatches[:4]) or "none on this rank"
+        raise RuntimeError(
+            f"[verify] {when} parameters differ (rank {dist.get_rank()}: {found}). {cause}"
+        )
+    if is_main_process():
+        checked = [
+            f"{count} {kind} across {axis} ({size})"
+            for count, kind, axis, size in (
+                (len(dense), "dense", "DP", dp_size),
+                (len(expert), "expert", "EDP", edp_size),
+                (len(replicas), "replicated", "TP", tp_size),
+            )
+            if size > 1
+        ]
+        if checked:
+            print(f"[verify] {when} params identical: {', '.join(checked)}", flush=True)
 
 
 def _data_parallel_group() -> dist.ProcessGroup:

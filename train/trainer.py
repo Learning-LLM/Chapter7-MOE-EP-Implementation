@@ -36,6 +36,7 @@ from .distributed import (
     clip_grad_norm,
     get_data_parallel_rank,
     get_data_parallel_world_size,
+    get_expert_data_parallel_rank,
     get_pipeline_model_parallel_world_size,
     get_world_size,
     grad_buckets_for_impl,
@@ -43,7 +44,7 @@ from .distributed import (
     is_main_process,
     resolve_grad_sync_impl,
     sync_gradients,
-    verify_initial_parameter_consistency,
+    verify_parameter_consistency,
     zero_gradients,
 )
 from .cuda_graph import GraphedForwardBackward
@@ -148,35 +149,85 @@ def _log_peak_memory(device: torch.device) -> None:
 
 
 def _save_checkpoint(model: Transformer, path: Path, step: int) -> None:
-    """Write this rank's model shard (one piece of the TP x PP grid).
+    """Write this rank's model shard (one piece of the TP x PP x EP grid).
 
-    With model parallelism the full model is partitioned two ways:
+    With model parallelism the full model is partitioned three ways:
 
     * **TP** splits each layer's weights across the tensor-parallel group, so a
       rank's ``state_dict()`` holds only its column/row slice of every parallel
       ``Linear`` (LayerNorms etc. are replicated).
     * **PP** splits the model by depth, so each pipeline stage owns a different
       *set* of layers entirely.
+    * **EP** splits each MoE layer's experts across the expert-parallel group.
+      A rank's ``state_dict()`` names its experts by *local* index
+      (``local_experts.0``, or row 0 of the stacked grouped weights);
+      ``local_experts`` records which global experts those are.
 
-    A single rank therefore holds only the ``(pp_rank, tp_rank)`` block of the
-    model. Saving just global rank 0 would drop every other shard. We tag each
-    file with both indices so the grid of shards can be reassembled.
+    A single rank therefore holds only the ``(pp_rank, tp_rank, ep_rank)`` block
+    of the model. Saving just global rank 0 would drop every other shard. We tag
+    each file with the indices so the grid of shards can be reassembled.
     """
-    tp_rank = mpu.get_tensor_model_parallel_rank()
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    pp_rank = mpu.get_pipeline_model_parallel_rank()
-    pp_size = mpu.get_pipeline_model_parallel_world_size()
+    experts = next((m for m in model.modules() if hasattr(m, "local_expert_indices")), None)
     torch.save(
         {
             "model": model.state_dict(),
             "step": step,
-            "tp_rank": tp_rank,
-            "tp_size": tp_size,
-            "pp_rank": pp_rank,
-            "pp_size": pp_size,
+            "tp_rank": mpu.get_tensor_model_parallel_rank(),
+            "tp_size": mpu.get_tensor_model_parallel_world_size(),
+            "pp_rank": mpu.get_pipeline_model_parallel_rank(),
+            "pp_size": mpu.get_pipeline_model_parallel_world_size(),
+            "ep_rank": mpu.get_expert_model_parallel_rank(),
+            "ep_size": mpu.get_expert_model_parallel_world_size(),
+            "local_experts": (
+                None
+                if experts is None
+                else (experts.local_expert_indices.start, experts.local_expert_indices.stop)
+            ),
         },
         path,
     )
+
+
+def _checkpoint_path(output_dir: Path, prefix: str) -> Path:
+    """``{prefix}_pp{p}_tp{t}.pt``, plus ``_ep{e}`` when EP > 1 (as Megatron names them)."""
+    name = (
+        f"{prefix}_pp{mpu.get_pipeline_model_parallel_rank()}"
+        f"_tp{mpu.get_tensor_model_parallel_rank()}"
+    )
+    if mpu.get_expert_model_parallel_world_size() > 1:
+        name += f"_ep{mpu.get_expert_model_parallel_rank()}"
+    return output_dir / f"{name}.pt"
+
+
+def _writes_checkpoint() -> bool:
+    """One writer per distinct shard.
+
+    Dense parameters are identical across DP, but experts only across EDP: the
+    DP ranks of one EP group hold different experts. So the first rank of each
+    EDP group writes, which at EP = 1 is the first DP rank, as before. Each
+    writer also holds a copy of the dense parameters; like Megatron's
+    non-distributed checkpoints, every EP rank's file includes them.
+    """
+    return get_expert_data_parallel_rank() == 0
+
+
+def _num_checkpoint_shards() -> int:
+    return (
+        mpu.get_tensor_model_parallel_world_size()
+        * mpu.get_pipeline_model_parallel_world_size()
+        * mpu.get_expert_model_parallel_world_size()
+    )
+
+
+def _parallel_layout() -> str:
+    """``2 DP × 2 TP`` style, with ``× 2 PP`` and ``(EP 2)`` where they apply."""
+    layout = f"{get_data_parallel_world_size()} DP × {mpu.get_tensor_model_parallel_world_size()} TP"
+    if mpu.get_pipeline_model_parallel_world_size() > 1:
+        layout += f" × {mpu.get_pipeline_model_parallel_world_size()} PP"
+    layout += f" = {get_world_size()} ranks"
+    if mpu.get_expert_model_parallel_world_size() > 1:
+        layout += f", EP {mpu.get_expert_model_parallel_world_size()}"
+    return layout
 
 
 def _cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -257,7 +308,6 @@ def _train_single_stage(
     """TP/SP/DP training with the whole model on every (TP) rank (pp == 1)."""
     dp_rank = get_data_parallel_rank()
     dp_world_size = get_data_parallel_world_size()
-    world_size = get_world_size()
     # NOTE: RNG is seeded once at startup via model_parallel_manual_seed() (in
     # train.main, before the model is built). We deliberately do NOT call
     # torch.manual_seed() here: it would clobber the tracker's default stream and
@@ -272,7 +322,7 @@ def _train_single_stage(
     # consistent by construction; this *verifies* that contract rather than
     # repairing it, and raises on any mismatch. Runs after .to(device) because the
     # equality check broadcasts over the (NCCL) process group on-device.
-    verify_initial_parameter_consistency(model)
+    verify_parameter_consistency(model)
 
     optimizer = _build_optimizer(model, args)
 
@@ -282,10 +332,9 @@ def _train_single_stage(
     capture = CaptureRange.from_args(args, device)
 
     output_dir = Path(args.output_dir)
-    # pp == 1 here, but TP can still be > 1: every TP rank owns a distinct shard
-    # and must save. DP replicas are identical, so only dp_rank 0 writes.
-    tp_rank = mpu.get_tensor_model_parallel_rank()
-    save_this_rank = get_data_parallel_rank() == 0
+    # pp == 1 here, but TP and EP can still be > 1: every TP rank, and every EP
+    # rank, owns a distinct shard and must save (see _writes_checkpoint).
+    save_this_rank = _writes_checkpoint()
     if save_this_rank:
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -446,8 +495,7 @@ def _train_single_stage(
                     f"ppl {math.exp(min(avg_loss, 20)):.2f} | "
                     f"{aux_str}"
                     f"lr {lr:.2e} | "
-                    f"{tok_per_sec:,.0f} tok/s (global, {dp_world_size} DP × "
-                    f"{world_size // dp_world_size} TP = {world_size} ranks)"
+                    f"{tok_per_sec:,.0f} tok/s (global, {_parallel_layout()})"
                 )
                 running_loss.zero_()
                 running_aux = 0.0
@@ -455,18 +503,17 @@ def _train_single_stage(
                 t0 = time.time()
 
             if (step + 1) % args.save_every == 0 and save_this_rank:
-                ckpt = output_dir / f"step_{step + 1}_pp0_tp{tp_rank}.pt"
-                _save_checkpoint(model, ckpt, step + 1)
-                _log(f"  saved {mpu.get_tensor_model_parallel_world_size()} TP shard(s) at step {step + 1}")
+                _save_checkpoint(model, _checkpoint_path(output_dir, f"step_{step + 1}"), step + 1)
+                _log(f"  saved {_num_checkpoint_shards()} model shard(s) at step {step + 1}")
 
             step += 1
 
     capture.close()
+    verify_parameter_consistency(model, when="final")
 
     if save_this_rank:
-        final = output_dir / f"final_pp0_tp{tp_rank}.pt"
-        _save_checkpoint(model, final, step)
-    _log("training done; final checkpoint shards written (one per TP rank)")
+        _save_checkpoint(model, _checkpoint_path(output_dir, "final"), step)
+    _log(f"training done; final checkpoint written ({_num_checkpoint_shards()} model shard(s))")
     _log_peak_memory(device)
 
 
@@ -481,7 +528,6 @@ def _train_pipeline(
     dp_world_size = get_data_parallel_world_size()
     tp_size = mpu.get_tensor_model_parallel_world_size()
     pp_size = mpu.get_pipeline_model_parallel_world_size()
-    pp_rank = mpu.get_pipeline_model_parallel_rank()
     # NOTE: RNG is seeded once at startup via model_parallel_manual_seed() (in
     # train.main, before the model is built). We deliberately do NOT call
     # torch.manual_seed() here: it would clobber the tracker's default stream and
@@ -497,7 +543,7 @@ def _train_pipeline(
     # consistent by construction; this *verifies* that contract rather than
     # repairing it, and raises on any mismatch. Runs after .to(device) because the
     # equality check broadcasts over the (NCCL) process group on-device.
-    verify_initial_parameter_consistency(model)
+    verify_parameter_consistency(model)
 
     optimizer = _build_optimizer(model, args)
 
@@ -521,11 +567,11 @@ def _train_pipeline(
 
     output_dir = Path(args.output_dir)
     tp_rank = mpu.get_tensor_model_parallel_rank()
-    # The model is sharded across the full TP x PP grid, so a shard must be saved
-    # for *every* (pp_rank, tp_rank) pair — not just tp_rank 0. DP replicas are
-    # identical, so only dp_rank 0 writes. That leaves tp_size x pp_size ranks
-    # writing, each its own block of the model.
-    save_this_rank = dp_rank == 0
+    # The model is sharded across the full TP x PP x EP grid, so a shard must be
+    # saved for *every* (pp_rank, tp_rank, ep_rank) — not just tp_rank 0. That
+    # leaves tp_size x pp_size x ep_size ranks writing, each its own block of
+    # the model (see _writes_checkpoint).
+    save_this_rank = _writes_checkpoint()
     if save_this_rank:
         output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -613,8 +659,7 @@ def _train_pipeline(
                     f"loss {avg_loss:.4f} | "
                     f"ppl {math.exp(min(avg_loss, 20)):.2f} | "
                     f"lr {lr:.2e} | "
-                    f"{tok_per_sec:,.0f} tok/s (global, {dp_world_size} DP × "
-                    f"{tp_size} TP × {pp_size} PP = {get_world_size()} ranks, "
+                    f"{tok_per_sec:,.0f} tok/s (global, {_parallel_layout()}, "
                     f"{num_microbatches} micro-batches)",
                     flush=True,
                 )
@@ -623,20 +668,15 @@ def _train_pipeline(
             t0 = time.time()
 
         if (step + 1) % args.save_every == 0 and save_this_rank:
-            ckpt = output_dir / f"step_{step + 1}_pp{pp_rank}_tp{tp_rank}.pt"
-            _save_checkpoint(model, ckpt, step + 1)
+            _save_checkpoint(model, _checkpoint_path(output_dir, f"step_{step + 1}"), step + 1)
             if is_logger:
-                print(
-                    f"  saved {pp_size}x{tp_size} = {pp_size * tp_size} model shards "
-                    f"at step {step + 1}",
-                    flush=True,
-                )
+                print(f"  saved {_num_checkpoint_shards()} model shards at step {step + 1}", flush=True)
 
     capture.close()
+    verify_parameter_consistency(model, when="final")
 
     if save_this_rank:
-        final = output_dir / f"final_pp{pp_rank}_tp{tp_rank}.pt"
-        _save_checkpoint(model, final, args.num_steps)
+        _save_checkpoint(model, _checkpoint_path(output_dir, "final"), args.num_steps)
     if is_logger:
         print(f"training done ({pp_size}-stage pipeline)", flush=True)
         _log_peak_memory(device)
