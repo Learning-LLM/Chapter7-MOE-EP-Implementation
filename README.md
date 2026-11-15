@@ -47,7 +47,7 @@ work is split into phases that each end in something testable.
 | 6 | Gradient sync: expert gradients over the expert-data-parallel group | ✅ done |
 | 7 | Global gradient norm and clipping | ✅ done |
 | 8 | Startup verification, checkpointing and logging | ✅ done |
-| 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | will be implemented and updated |
+| 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | ✅ done |
 | 10 | Drop-and-pad (fixed expert capacity) and CUDA graphs | will be implemented and updated |
 
 Three design decisions apply throughout:
@@ -1301,8 +1301,52 @@ parameter list per check. Phase 9 runs pipeline + EP end to end.
 
 ## Phase 9 — End-to-end runs
 
-Will be implemented and updated. Scope: loss curves for all-gather vs.
-all-to-all at EP = 1, 2, 4, and pipeline + EP.
+This phase runs the real trainer, `train.train`, on wikitext-2 in every
+layout and compares the loss curves. No code changed.
+
+### How it was verified
+
+* **Same data everywhere.** The global batch (batch per DP rank ×
+  micro-batches × DP) and the seed are kept fixed. `DistributedSampler` deals
+  one shuffled list to the DP ranks in turn, so every layout sees the same
+  sequences at every step.
+* **The right reference.** The baseline is the all-gather dispatcher at
+  EP = 1 with `--no-moe-expert-fc2-bias`, the same math as the all-to-all
+  path. TP and PP start from different initial weights than TP = PP = 1, so
+  each of those layouts is compared with itself at EP = 1.
+* **A noise floor first.** In fp32 with dropout 0, a rerun is bit-identical.
+  A run that changes only the summation order (`--grad-sync-impl fused`)
+  drifts slowly as training amplifies rounding differences. A correct EP run
+  should drift like that, and no more.
+* **Compared:** all-to-all at EP = 1, 2 and 4, with sequential and grouped
+  experts, TP + SP + EP, and PP + EP. Every curve stays at the noise floor,
+  the aux loss included. The phase 8 consistency check passes at the end of
+  every run.
+* **Mutants.** Phase 6's two gradient-sync bugs were rerun end to end:
+  expert gradients summed over DP, and divided by EDP instead of DP. Both
+  show up clearly above the noise floor.
+* **Throughput and memory** were measured in bf16 with grouped GEMM.
+
+### Findings
+
+* **A loss curve is a weak detector.** Both mutants pass the consistency
+  check, since every copy stays identical, just wrong. Both also train to
+  nearly the same final loss. They only stand out against a tight reference
+  in the first steps. Dividing by EDP doubles the expert gradients, which
+  Adam mostly normalizes away. That is why phases 5–7 test gradients directly.
+* **The pipeline loop straddles epochs.** When a DP rank's shard holds an odd
+  number of micro-batches, a step takes the last micro-batch of one epoch and
+  the first of the next. The single-stage loop starts each epoch on a step
+  boundary instead, so after the first epoch PP and PP = 1 train on
+  different batches. This isn't EP, and dates from chapter 5; it is why PP
+  is only compared with PP.
+* **EP is slower on this model, and saves little memory.** The experts are a
+  minority of the parameters here; the embedding and LM head dominate. Each
+  MoE layer adds a count exchange, a host sync and two all-to-alls, and on one
+  node that costs more than the expert GEMMs it splits. The all-to-all
+  dispatcher at EP = 1, with no communication, is as fast as all-gather. EP
+  pays off when the experts are what doesn't fit. Phase 10 removes the host
+  sync.
 
 ## Phase 10 — Drop-and-pad and CUDA graphs
 
