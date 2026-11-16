@@ -40,9 +40,12 @@ from ..mappings import all_to_all, gather_along_first_dim, reduce_scatter_along_
 from ..nvtx import nvtx_range
 from .moe_utils import (
     compiled_permute_indexed,
+    compiled_permute_padded,
     compiled_unpermute_indexed,
+    get_capacity,
     permute,
     permute_indexed,
+    permute_padded,
     unpermute,
     unpermute_indexed,
 )
@@ -134,23 +137,34 @@ def _comm_dtype(x: torch.Tensor) -> torch.dtype:
 
 
 class MoEAlltoAllTokenDispatcher:
-    """Megatron's ``MoEAlltoAllTokenDispatcher``, dropless.
+    """Megatron's ``MoEAlltoAllTokenDispatcher``.
 
     ``dispatch`` takes this rank's ``(T, H)`` tokens (a sequence shard under SP)
     and returns the rows routed to *this rank's* experts, from every rank of its
     TP × EP group, sorted by local expert, with their router probabilities.
     ``combine`` is the mirror image and returns ``(T, H)``.
 
-    Every split size comes from one all-gather of the per-expert token counts
-    over TP × EP, followed by one device-to-host copy, so all ranks derive
-    mutually consistent sizes. With TP = EP = 1 there is nothing to exchange and
-    no host sync, and the dispatcher reduces to a local permutation.
+    **Dropless** (the default), every split size comes from one all-gather of
+    the per-expert token counts over TP × EP, followed by one device-to-host
+    copy, so all ranks derive mutually consistent sizes. With TP = EP = 1 there
+    is nothing to exchange and no host sync, and the dispatcher reduces to a
+    local permutation. With a capacity but no padding the router has dropped
+    tokens, so even the local row count must be read on the host first.
+
+    **Drop-and-pad** (``moe_pad_expert_input_to_capacity``): the router has
+    given every expert exactly ``capacity`` of this rank's tokens, so every size
+    is a constant. Nothing is exchanged but the tokens, nothing reaches the
+    host, and permutation 2 is a fixed reshape. The whole layer can then be
+    captured in a CUDA graph.
     """
 
     def __init__(self, config, local_expert_indices: range) -> None:
         self.num_experts = config.num_moe_experts
         self.topk = config.moe_router_topk
         self.compiled = config.moe_compile_routing
+        self.drops_tokens = config.moe_expert_capacity_factor is not None
+        self.drop_and_pad = config.moe_pad_expert_input_to_capacity
+        self.capacity_factor = config.moe_expert_capacity_factor
         self.local_expert_indices = local_expert_indices
         self.num_local_experts = len(local_expert_indices)
         self.tp_size = mpu.get_tensor_model_parallel_world_size()
@@ -173,6 +187,7 @@ class MoEAlltoAllTokenDispatcher:
         self._num_tokens: int | None = None
         self._output_dtype: torch.dtype | None = None
         self._splits: _Splits | None = None
+        self._capacity: int | None = None
 
     def _gather_counts(self, local_counts: torch.Tensor) -> torch.Tensor:
         """``[tp, ep, E]``: how many tokens every rank of my TP × EP group routed to each expert."""
@@ -206,18 +221,29 @@ class MoEAlltoAllTokenDispatcher:
         this rank's local experts sorted by expert, ``(num_local_experts,)``
         counts on the device, and each row's router probability.
         """
+        if self.drop_and_pad:
+            return self._dispatch_padded(hidden_states, probs, routing_map)
         num_tokens = hidden_states.shape[0]
         with nvtx_range("count all-gather"):
             counts = self._gather_counts(routing_map.sum(dim=0))
             start, stop = self.local_expert_indices.start, self.local_expert_indices.stop
             tokens_per_expert = counts[:, :, start:stop].sum(dim=(0, 1))
 
-        # Queued before the host sync below, so the GPU has work while the CPU
-        # waits for the counts.
+        table = None
+        num_out_tokens = num_tokens * self.topk
+        if self.drops_tokens:
+            # Dropped tokens leave fewer than num_tokens * topk rows, and
+            # permutation 1 needs to know how many before it can run.
+            with nvtx_range("split-size sync"):
+                table = counts.tolist()
+            num_out_tokens = sum(table[self.tp_rank][self.ep_rank])
+
+        # Dropless, this is queued before the host sync below, so the GPU has
+        # work while the CPU waits for the counts.
         with nvtx_range("permutation 1"):
             permute_fn = compiled_permute_indexed if self.compiled else permute_indexed
             tokens, permuted_probs, self._sorted_indices, _ = permute_fn(
-                hidden_states, probs, routing_map, num_tokens * self.topk
+                hidden_states, probs, routing_map, num_out_tokens
             )
             tokens = tokens.to(_comm_dtype(tokens))
         self._num_tokens = num_tokens
@@ -226,9 +252,11 @@ class MoEAlltoAllTokenDispatcher:
         if not self.communicates:
             return tokens, tokens_per_expert, permuted_probs
 
-        with nvtx_range("split-size sync"):
-            # The one device-to-host copy per layer: collectives need Python sizes.
-            splits = self._split_sizes(counts.tolist())
+        if table is None:
+            with nvtx_range("split-size sync"):
+                # The one device-to-host copy per layer: collectives need Python sizes.
+                table = counts.tolist()
+        splits = self._split_sizes(table)
         self._splits = splits
         with nvtx_range("ep all-to-all"):
             ep_group = mpu.get_expert_model_parallel_group()
@@ -244,8 +272,79 @@ class MoEAlltoAllTokenDispatcher:
                 permuted_probs = _sort_chunks(permuted_probs, splits.chunks, self._sort_order)
         return tokens, tokens_per_expert, permuted_probs
 
+    def _dispatch_padded(
+        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """:meth:`dispatch` for drop-and-pad: the same steps, every size a constant.
+
+        Each rank sends ``capacity`` rows per expert, so each split is
+        ``num_local_experts * capacity`` rows and each local expert receives
+        ``tp * ep * capacity``. All ranks of the TP × EP group route the same
+        number of tokens (one micro-batch each), so they agree on ``capacity``
+        without exchanging anything.
+        """
+        num_tokens = hidden_states.shape[0]
+        capacity = get_capacity(num_tokens, self.topk, self.num_experts, self.capacity_factor)
+        with nvtx_range("permutation 1"):
+            permute_fn = compiled_permute_padded if self.compiled else permute_padded
+            tokens, permuted_probs, self._sorted_indices = permute_fn(
+                hidden_states, probs, routing_map, capacity
+            )
+            tokens = tokens.to(_comm_dtype(tokens))
+        self._num_tokens = num_tokens
+        self._output_dtype = hidden_states.dtype
+        self._splits = None
+        self._capacity = capacity
+        tp, ep, num_local = self.tp_size, self.ep_size, self.num_local_experts
+        tokens_per_expert = torch.full(
+            (num_local,), tp * ep * capacity, dtype=torch.long, device=tokens.device
+        )
+        if not self.communicates:
+            return tokens, tokens_per_expert, permuted_probs
+
+        with nvtx_range("ep all-to-all"):
+            ep_group = mpu.get_expert_model_parallel_group()
+            tokens = all_to_all(ep_group, tokens)
+            permuted_probs = all_to_all(ep_group, permuted_probs)
+        with nvtx_range("tp all-gather"):
+            tp_group = mpu.get_tensor_model_parallel_group()
+            tokens = gather_along_first_dim(tokens, tp_group)
+            permuted_probs = gather_along_first_dim(permuted_probs, tp_group)
+        if num_local > 1:
+            with nvtx_range("permutation 2"):
+                # (tp, source ep, local expert) -> (local expert, tp, source ep)
+                tokens = tokens.view(tp * ep, num_local, capacity, -1).transpose(0, 1)
+                tokens = tokens.reshape(-1, hidden_states.shape[-1])
+                permuted_probs = permuted_probs.view(tp * ep, num_local, capacity)
+                permuted_probs = permuted_probs.transpose(0, 1).reshape(-1)
+        return tokens, tokens_per_expert, permuted_probs
+
+    def _combine_padded(self, y: torch.Tensor) -> torch.Tensor:
+        """The mirror image of :meth:`_dispatch_padded`."""
+        if self.communicates:
+            tp, ep, num_local = self.tp_size, self.ep_size, self.num_local_experts
+            if num_local > 1:
+                with nvtx_range("unpermutation 2"):
+                    y = y.view(num_local, tp * ep, self._capacity, -1).transpose(0, 1)
+                    y = y.reshape(-1, y.shape[-1])
+            if tp > 1:
+                with nvtx_range("tp reduce-scatter"):
+                    dtype = y.dtype
+                    y = reduce_scatter_along_first_dim(
+                        y.float(), mpu.get_tensor_model_parallel_group()
+                    ).to(dtype)
+            with nvtx_range("ep all-to-all"):
+                y = all_to_all(mpu.get_expert_model_parallel_group(), y)
+        with nvtx_range("unpermutation 1"):
+            unpermute_fn = compiled_unpermute_indexed if self.compiled else unpermute_indexed
+            output = unpermute_fn(y.to(self._output_dtype), None, self._sorted_indices, self._num_tokens)
+        self._sorted_indices = self._num_tokens = self._output_dtype = self._capacity = None
+        return output
+
     def combine(self, expert_output: torch.Tensor) -> torch.Tensor:
         """Bring the expert outputs back to their tokens; returns ``(T, H)``."""
+        if self.drop_and_pad:
+            return self._combine_padded(expert_output)
         splits = self._splits
         y = expert_output
         if splits is not None:

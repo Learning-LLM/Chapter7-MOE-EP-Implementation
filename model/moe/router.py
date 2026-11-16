@@ -25,6 +25,11 @@ three things now span the TP group, as in Megatron:
 * the router weight is tagged ``sequence_parallel``, so its gradient (a
   partial sum, like a LayerNorm's under SP) is summed over TP.
 
+**Token dropping.** With ``moe_expert_capacity_factor`` each expert keeps at
+most ``capacity`` of this rank's tokens, after the top-k; with
+``moe_pad_expert_input_to_capacity`` exactly that many (see
+:func:`~model.moe.moe_utils.apply_router_token_dropping`).
+
 Trimmed from ``megatron/core/transformer/moe/router.py``.
 """
 
@@ -40,8 +45,10 @@ from ..config import TransformerConfig
 from ..nvtx import nvtx_range
 from .moe_utils import (
     MoEAuxLossAutoScaler,
+    apply_router_token_dropping,
     compiled_route,
     compute_aux_loss_scores,
+    get_capacity,
     save_aux_loss_for_logging,
     switch_load_balancing_loss_func,
     topk_routing_with_score_function,
@@ -70,6 +77,28 @@ class TopKRouter(nn.Module):
         )
         if self.sequence_partitioned:
             self.weight.sequence_parallel = True
+
+    def capacity(self, num_tokens: int) -> int | None:
+        """Rows per expert from this rank's ``num_tokens`` tokens; ``None`` when dropless."""
+        if self.config.moe_expert_capacity_factor is None:
+            return None
+        return get_capacity(
+            num_tokens, self.topk, self.num_experts, self.config.moe_expert_capacity_factor
+        )
+
+    def _apply_token_dropping(
+        self, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        capacity = self.capacity(probs.shape[0])
+        if capacity is None:
+            return probs, routing_map
+        return apply_router_token_dropping(
+            probs,
+            routing_map,
+            capacity,
+            self.config.moe_token_drop_policy,
+            self.config.moe_pad_expert_input_to_capacity,
+        )
 
     def gating(self, x: torch.Tensor) -> torch.Tensor:
         """Router logits, computed in fp32 regardless of the activation dtype."""
@@ -150,6 +179,9 @@ class TopKRouter(nn.Module):
                 self.use_pre_softmax,
                 aux_coeff,
                 z_coeff,
+                self.capacity(x.shape[0]),
+                self.config.moe_token_drop_policy,
+                self.config.moe_pad_expert_input_to_capacity,
             )
         if aux_loss_unscaled is not None:
             save_aux_loss_for_logging(aux_loss_unscaled)
@@ -176,6 +208,10 @@ class TopKRouter(nn.Module):
                 use_pre_softmax=self.use_pre_softmax,
                 score_function=self.score_function,
             )
+        with nvtx_range("token-dropping"):
+            probs, routing_map = self._apply_token_dropping(probs, routing_map)
+        # The aux loss recomputes its routing from the logits, so it sees every
+        # token's choice, dropped or not (as in Megatron).
         with nvtx_range("aux-loss"):
             probs = self._apply_aux_loss(probs, logits, routing_map)
         return probs, routing_map

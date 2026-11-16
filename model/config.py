@@ -17,6 +17,7 @@ from . import parallel_state as mpu
 # way would close an import cycle.
 SEGMENT_SUM_BACKENDS = ("torch", "triton_split", "triton_atomic")
 MOE_TOKEN_DISPATCHER_TYPES = ("allgather", "alltoall")
+MOE_TOKEN_DROP_POLICIES = ("probs", "position")
 
 
 def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int) -> int:
@@ -77,6 +78,16 @@ class TransformerConfig:
     moe_compile_routing: bool = False
     # 1 -> every layer is MoE; N -> every Nth layer is MoE (the rest stay dense).
     moe_layer_freq: int = 1
+    # Token dropping (Megatron's names). None is dropless. Otherwise each expert
+    # takes at most ceil(T * topk / E * factor) of a rank's T tokens; the rest
+    # of its tokens are dropped, chosen by moe_token_drop_policy: "probs" keeps
+    # the most probable, "position" the earliest. Needs the all-to-all dispatcher.
+    moe_expert_capacity_factor: float | None = None
+    # Also top every expert up to exactly its capacity with probability-0
+    # rows. Every split size is then a constant: no host sync, so the MoE layer
+    # can be captured in a CUDA graph.
+    moe_pad_expert_input_to_capacity: bool = False
+    moe_token_drop_policy: str = "probs"
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
@@ -143,8 +154,25 @@ class TransformerConfig:
                     f"must be one of {SEGMENT_SUM_BACKENDS}"
                 )
             self._validate_expert_parallel()
+            self._validate_token_dropping()
         elif self.expert_model_parallel_size != 1:
             raise ValueError("expert_model_parallel_size > 1 needs num_moe_experts")
+
+    def _validate_token_dropping(self) -> None:
+        if self.moe_pad_expert_input_to_capacity and self.moe_expert_capacity_factor is None:
+            raise ValueError("moe_pad_expert_input_to_capacity needs moe_expert_capacity_factor")
+        if self.moe_token_drop_policy not in MOE_TOKEN_DROP_POLICIES:
+            raise ValueError(
+                f"moe_token_drop_policy ({self.moe_token_drop_policy!r}) must be one of "
+                f"{MOE_TOKEN_DROP_POLICIES}"
+            )
+        if self.moe_expert_capacity_factor is None:
+            return
+        if self.moe_expert_capacity_factor <= 0:
+            raise ValueError("moe_expert_capacity_factor must be > 0 (or None for dropless)")
+        # The all-gather dispatcher sizes its permutation as num_tokens * topk.
+        if self.moe_token_dispatcher_type != "alltoall":
+            raise ValueError("moe_expert_capacity_factor needs moe_token_dispatcher_type='alltoall'")
 
     def _validate_expert_parallel(self) -> None:
         ep = self.expert_model_parallel_size

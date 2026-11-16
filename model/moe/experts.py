@@ -395,7 +395,7 @@ class GroupedExperts(nn.Module):
         with nvtx_range("group-offsets"):
             # Cumulative row counts = the group boundaries grouped_mm wants.
             # ``offs[-1] == num_routed_tokens``: the dispatcher emits exactly
-            # ``num_tokens * topk`` rows and every one of them is routed, so the
+            # the rows it counts (drop-and-pad's padding rows included), so the
             # input is *compact*. That matters — grouped_mm leaves rows beyond
             # ``offs[-1]`` unwritten (in the output *and* in the input gradient),
             # so a padded input would need those tail rows masked before use.

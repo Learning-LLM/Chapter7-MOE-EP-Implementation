@@ -22,10 +22,70 @@ This README refers to its sections throughout.
   - [Example B: 8 GPUs, TP = 2, PP = 2, EP = 2](#example-b-8-gpus-tp--2-pp--2-ep--2)
   - [Example C: 8 GPUs, TP = 2, PP = 1, EP = 2](#example-c-8-gpus-tp--2-pp--1-ep--2)
   - [Group members in each example](#group-members-in-each-example)
-  - [Checking a layout yourself](#checking-a-layout-yourself)
-- [Phases 2–10](#phase-2--communication-primitives)
-- [Background: chapter 6](#background-chapter-6) — the all-gather dispatcher,
-  grouped GEMM, and the five optimization reports this chapter builds on
+- [Phase 2 — Communication primitives](#phase-2--communication-primitives)
+  - [The whole flow, on an example](#the-whole-flow-on-an-example)
+  - [The all-gather / reduce-scatter pair](#the-all-gather--reduce-scatter-pair)
+  - [Failing loudly instead of hanging](#failing-loudly-instead-of-hanging)
+  - [Checking it yourself](#checking-it-yourself)
+- [Phase 3 — Experts and RNG](#phase-3--experts-and-rng)
+  - [1. Local experts, initialized as if EP = 1](#1-local-experts-initialized-as-if-ep--1)
+  - [2. No TP communication inside the experts](#2-no-tp-communication-inside-the-experts)
+  - [3. The probability goes inside the expert](#3-the-probability-goes-inside-the-expert)
+  - [4. Tags](#4-tags)
+  - [Checking it yourself](#checking-it-yourself-1)
+- [Phase 4 — Router under sequence parallelism](#phase-4--router-under-sequence-parallelism)
+  - [The aux loss](#the-aux-loss)
+  - [The z-loss](#the-z-loss)
+  - [The router weight's gradient](#the-router-weights-gradient)
+  - [Compiled routing](#compiled-routing)
+  - [Checking it yourself](#checking-it-yourself-2)
+- [Phase 5 — The all-to-all token dispatcher](#phase-5--the-all-to-all-token-dispatcher)
+  - [The layer](#the-layer)
+  - [One host sync per layer](#one-host-sync-per-layer)
+  - [The details](#the-details)
+  - [What an expert's gradient now means](#what-an-experts-gradient-now-means)
+- [Phase 6 — Gradient sync](#phase-6--gradient-sync)
+  - [Which group, and what to divide by](#which-group-and-what-to-divide-by)
+  - [In each impl](#in-each-impl)
+  - [Not yet](#not-yet)
+  - [Checking it yourself](#checking-it-yourself-3)
+- [Phase 7 — Global gradient norm and clipping](#phase-7--global-gradient-norm-and-clipping)
+  - [Counting every gradient exactly once](#counting-every-gradient-exactly-once)
+  - [A bug this found: the row-parallel bias under SP](#a-bug-this-found-the-row-parallel-bias-under-sp)
+  - [Checking it yourself](#checking-it-yourself-4)
+- [Phase 8 — Verification, checkpointing and logging](#phase-8--verification-checkpointing-and-logging)
+  - [Where each parameter lives, and the consistency check](#where-each-parameter-lives-and-the-consistency-check)
+  - [Checkpoints: one file per distinct shard](#checkpoints-one-file-per-distinct-shard)
+  - [Logging](#logging)
+  - [Checking it yourself](#checking-it-yourself-5)
+- [Phase 9 — End-to-end runs](#phase-9--end-to-end-runs)
+  - [How it was verified](#how-it-was-verified)
+  - [Findings](#findings)
+- [Phase 10 — Drop-and-pad and CUDA graphs](#phase-10--drop-and-pad-and-cuda-graphs)
+  - [Capacity, dropping and padding](#capacity-dropping-and-padding)
+  - [The dispatcher with every size constant](#the-dispatcher-with-every-size-constant)
+  - [`--cuda-graph`](#--cuda-graph)
+  - [Checking it yourself](#checking-it-yourself-6)
+  - [End to end](#end-to-end)
+- [Background: chapter 6](#background-chapter-6)
+  - [Optimizations](#optimizations)
+  - [What changed vs. chapter 5](#what-changed-vs-chapter-5)
+  - [Part 1 — The problem: MoE and sequence parallelism disagree](#part-1--the-problem-moe-and-sequence-parallelism-disagree)
+  - [Part 2 — The fix: the all-gather dispatcher](#part-2--the-fix-the-all-gather-dispatcher)
+  - [Part 3 — A forward pass, in shapes](#part-3--a-forward-pass-in-shapes)
+  - [Part 4 — Getting the backward pass right](#part-4--getting-the-backward-pass-right)
+  - [Part 5 — Why it does not deadlock](#part-5--why-it-does-not-deadlock)
+  - [Part 6 — Grouped GEMM: the expert loop becomes two kernels](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)
+    - [The problem, from a trace](#the-problem-from-a-trace)
+    - [The fix](#the-fix)
+    - [A worked example: one forward pass through the bank](#a-worked-example-one-forward-pass-through-the-bank)
+    - [Five details that are easy to get wrong](#five-details-that-are-easy-to-get-wrong)
+    - [Checking it](#checking-it)
+  - [Part 7 — How to run](#part-7--how-to-run)
+    - [MoE + tensor + sequence parallelism (the new path)](#moe--tensor--sequence-parallelism-the-new-path)
+    - [The fastest configuration](#the-fastest-configuration)
+    - [On the cluster](#on-the-cluster)
+  - [Where this led](#where-this-led)
 
 ---
 
@@ -39,16 +99,16 @@ work is split into phases that each end in something testable.
 
 | Phase | What it adds | Status |
 | --- | --- | --- |
-| 1 | Process groups for EP, configuration and CLI flags | ✅ done |
-| 2 | Communication primitives: all-to-all, uneven all-gather / reduce-scatter | ✅ done |
-| 3 | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | ✅ done |
-| 4 | Router under sequence parallelism: aux / z-loss on a sequence shard | ✅ done |
-| 5 | The all-to-all token dispatcher, wired into the MoE layer | ✅ done |
-| 6 | Gradient sync: expert gradients over the expert-data-parallel group | ✅ done |
-| 7 | Global gradient norm and clipping | ✅ done |
-| 8 | Startup verification, checkpointing and logging | ✅ done |
-| 9 | End-to-end runs: loss-curve equivalence, pipeline + EP | ✅ done |
-| 10 | Drop-and-pad (fixed expert capacity) and CUDA graphs | will be implemented and updated |
+| [1](#phase-1--process-groups-and-configuration) | Process groups for EP, configuration and CLI flags | ✅ done |
+| [2](#phase-2--communication-primitives) | Communication primitives: all-to-all, uneven all-gather / reduce-scatter | ✅ done |
+| [3](#phase-3--experts-and-rng) | Experts and RNG: local experts only, dispatcher-owned communication, EP-invariant init | ✅ done |
+| [4](#phase-4--router-under-sequence-parallelism) | Router under sequence parallelism: aux / z-loss on a sequence shard | ✅ done |
+| [5](#phase-5--the-all-to-all-token-dispatcher) | The all-to-all token dispatcher, wired into the MoE layer | ✅ done |
+| [6](#phase-6--gradient-sync) | Gradient sync: expert gradients over the expert-data-parallel group | ✅ done |
+| [7](#phase-7--global-gradient-norm-and-clipping) | Global gradient norm and clipping | ✅ done |
+| [8](#phase-8--verification-checkpointing-and-logging) | Startup verification, checkpointing and logging | ✅ done |
+| [9](#phase-9--end-to-end-runs) | End-to-end runs: loss-curve equivalence, pipeline + EP | ✅ done |
+| [10](#phase-10--drop-and-pad-and-cuda-graphs) | Drop-and-pad (fixed expert capacity) and CUDA graphs | ✅ done |
 
 Three design decisions apply throughout:
 
@@ -163,7 +223,7 @@ rank 0 of this example:
 
 ## Phase 2 — Communication primitives
 
-The all-to-all dispatcher (phase 5) moves tokens with three collectives whose
+The all-to-all dispatcher ([phase 5](#phase-5--the-all-to-all-token-dispatcher)) moves tokens with three collectives whose
 sizes change every step, because they depend on the routing. Chapter 6 only had
 equal-sized sequence collectives. This phase adds the three uneven ones to
 [`model/mappings.py`](model/mappings.py), each as an autograd function, and
@@ -182,7 +242,7 @@ and `reduce_scatter_to_sequence_parallel_region(..., input_split_sizes=...)`.
 
 ### The whole flow, on an example
 
-This walks one MoE layer through the dispatcher phase 5 will build (Megatron's
+This walks one MoE layer through the dispatcher [phase 5](#phase-5--the-all-to-all-token-dispatcher) will build (Megatron's
 `MoEAlltoAllTokenDispatcher`), to show where each primitive is used and where
 its split sizes come from.
 
@@ -260,7 +320,7 @@ The lists are consistent by construction, because every rank derives them from
 the same gathered table. Rank 0 sends rank 2 `input_splits[1] = 3` rows, and
 rank 2 expects `output_splits[0] = 3` from rank 0. Collectives need Python
 lists, so this is where the dispatcher syncs with the host, once per layer.
-Phase 10 removes that sync.
+[Phase 10](#phase-10--drop-and-pad-and-cuda-graphs) removes that sync.
 
 #### Step 3: permutation 1 (no communication)
 
@@ -395,7 +455,7 @@ after the TP all-gather, both TP halves of an expert compute a *partial*
 gradient for the same input tokens (`fc1` is column-parallel). The reduce-scatter
 in the all-gather's backward is what sums those partials, and it hands each
 rank only its own tokens' sum. So, unlike chapter 6's experts, the experts in
-phase 3 must **not** all-reduce their own input gradient, or it would be counted
+[phase 3](#phase-3--experts-and-rng) must **not** all-reduce their own input gradient, or it would be counted
 twice. The same holds for the router-probability gradient, which also comes back
 through this reduce-scatter.
 
@@ -413,7 +473,7 @@ posting anything and raises `ValueError` in these cases:
 
 Only this rank's own information can be checked here. A disagreement *between*
 ranks, for example ep0 expecting 3 rows that ep1 only sends 2 of, can't be
-caught without another collective, so phase 5 has to make it impossible by
+caught without another collective, so [phase 5](#phase-5--the-all-to-all-token-dispatcher) has to make it impossible by
 construction: every rank derives its sizes from the same gathered count table.
 
 ### Checking it yourself
@@ -466,9 +526,9 @@ The rest are reported as skipped.
 
 This phase changes the experts in
 [`model/moe/experts.py`](model/moe/experts.py) so the all-to-all dispatcher
-(phase 5) can drive them. The `MoELayer` still refuses
+([phase 5](#phase-5--the-all-to-all-token-dispatcher)) can drive them. The `MoELayer` still refuses
 `--moe-token-dispatcher-type alltoall`, so training runs exactly as before. With
-the default all-gather dispatcher, the model is bit-identical to the phase 2
+the default all-gather dispatcher, the model is bit-identical to the [phase 2](#phase-2--communication-primitives)
 commit: same weights, outputs and gradients, for both expert implementations.
 
 | | All-gather dispatcher (chapter 6) | All-to-all dispatcher |
@@ -525,7 +585,7 @@ and agree across EDP replicas, which hold the same experts.
 Chapter 6's experts are TP-sharded like the dense MLP: `fc1` is column-parallel
 and all-reduces its input gradient, `fc2` is row-parallel and all-reduces its
 output. With the all-to-all dispatcher, the TP all-gather before the experts
-and the reduce-scatter after them already do both jobs (phase 2). The
+and the reduce-scatter after them already do both jobs ([phase 2](#phase-2--communication-primitives)). The
 reduce-scatter in the all-gather's backward sums the input gradients, and the
 reduce-scatter itself sums the outputs. If the experts kept their own
 collectives, both would be counted twice. `ColumnParallelLinear` and
@@ -555,8 +615,8 @@ as `bias · p` after `fc2`. This code keeps the simpler rule.
 ### 4. Tags
 
 Every expert parameter is tagged `allreduce = False`, Megatron's marker, so the
-gradient sync (phase 6), the gradient norm (phase 7) and the startup checks
-(phase 8) can tell expert parameters from dense ones. Megatron sets it only
+gradient sync ([phase 6](#phase-6--gradient-sync)), the gradient norm ([phase 7](#phase-7--global-gradient-norm-and-clipping)) and the startup checks
+([phase 8](#phase-8--verification-checkpointing-and-logging)) can tell expert parameters from dense ones. Megatron sets it only
 when EP > 1. Here it is set always, which is equivalent because the
 expert-data-parallel group *is* the data-parallel group at EP = 1.
 
@@ -684,7 +744,7 @@ the same parameters as before, in the same order.
 
 `--moe-compile-routing` fuses gating, top-k and both losses into one
 `torch.compile` graph, and the count all-reduce can't go inside it. For a
-sequence-partitioned router it is rejected at startup. Phase 5 makes the
+sequence-partitioned router it is rejected at startup. [Phase 5](#phase-5--the-all-to-all-token-dispatcher) makes the
 compiled permutations work with the new dispatcher, so compiled routing is
 available with the all-to-all dispatcher at TP = 1.
 
@@ -736,7 +796,7 @@ fail six of the twelve checks:
 
 ## Phase 5 — The all-to-all token dispatcher
 
-Phases 2–4 built the pieces; this phase puts them together.
+[Phases 2–4](#phase-2--communication-primitives) built the pieces; this phase puts them together.
 `MoEAlltoAllTokenDispatcher` in
 [`model/moe/token_dispatcher.py`](model/moe/token_dispatcher.py) is Megatron's
 dispatcher of the same name, dropless. It runs exactly the eleven steps of
@@ -747,7 +807,7 @@ dispatcher of the same name, dropless. It runs exactly the eleven steps of
 ### The layer
 
 With the all-to-all dispatcher the MoE layer is simpler than chapter 6's. Each
-TP rank routes its own sequence shard (phase 4), and the tokens come back as
+TP rank routes its own sequence shard ([phase 4](#phase-4--router-under-sequence-parallelism)), and the tokens come back as
 that same shard:
 
 ```python
@@ -764,7 +824,7 @@ Three things from chapter 6 are gone:
 * the reduce-scatter at the end.
 
 The all-gather path is unchanged. A 2-layer model at TP = 2 with SP gives
-bit-identical loss and gradients to the phase 4 commit, with both expert
+bit-identical loss and gradients to the [phase 4](#phase-4--router-under-sequence-parallelism) commit, with both expert
 implementations.
 
 ### One host sync per layer
@@ -795,22 +855,22 @@ permutation 1 and never syncs, so `--cuda-graph` still works there.
   the sort order is the identity, and the copy is skipped (Megatron's
   `num_local_experts > 1`).
 * **The TP reduce-scatter runs in fp32,** then casts back, as in Megatron. It
-  sums the two TP halves' partial fc2 outputs (phase 3: no TP communication
+  sums the two TP halves' partial fc2 outputs ([phase 3](#phase-3--experts-and-rng): no TP communication
   inside the experts).
 * **No probabilities in step 11.** They were applied inside the expert, before
-  fc2 (phase 3), so `unpermute_indexed` now accepts `probs=None` and just sums a
+  fc2 ([phase 3](#phase-3--experts-and-rng)), so `unpermute_indexed` now accepts `probs=None` and just sums a
   token's top-k rows.
 * **Compiled routing** (`--moe-compile-routing`) now covers this dispatcher too:
   permutation 1 and step 11 use the compiled `permute_indexed` /
   `unpermute_indexed`. The compiled *router* is still rejected for a
-  sequence-partitioned router (TP > 1, see phase 4), so in practice this means
+  sequence-partitioned router (TP > 1, see [phase 4](#phase-4--router-under-sequence-parallelism)), so in practice this means
   TP = 1 with any EP.
 
 ### What an expert's gradient now means
 
 With EP, expert 3's tokens come from every DP rank in its EP group. Its
 gradient after backward is therefore already the *sum* over those DP ranks,
-where a dense parameter's gradient covers only its own rank's tokens. Phase 6
+where a dense parameter's gradient covers only its own rank's tokens. [Phase 6](#phase-6--gradient-sync)
 has to take this into account: expert gradients are summed only over the
 expert-data-parallel group, but divided by the full DP size.
 
@@ -830,7 +890,7 @@ gradient must end up as `(1 / DP) · Σ over all DP micro-batches`.
   DP and divided by DP, as before.
 * An **expert** gradient already covers every micro-batch in its EP group:
   the all-to-all brought those tokens here, and its backward brought their
-  gradients back (phase 5). The other EP ranks hold *different* experts, so
+  gradients back ([phase 5](#phase-5--the-all-to-all-token-dispatcher)). The other EP ranks hold *different* experts, so
   summing over DP would add unrelated experts together. It is summed over
   **EDP**, the ranks holding the same expert, and then divided by **DP**, not
   EDP. EP × EDP = DP, so the sum covers all DP micro-batches exactly once.
@@ -846,7 +906,7 @@ experts' gradient from micro-batches 2 and 3:
 
 Dividing by EDP would make expert gradients EP times too large.
 
-Which parameters are experts is read off the tag phase 3 put on them,
+Which parameters are experts is read off the tag [phase 3](#phase-3--experts-and-rng) put on them,
 Megatron's `param.allreduce = False`:
 
 ```python
@@ -860,7 +920,7 @@ At EP = 1 the EDP group *is* the DP group, so experts stay with the dense
 gradients, exactly as in chapter 6 (Megatron likewise tags them only at
 EP > 1). This matters more than it looks: putting them in their own messages
 changes how NCCL chunks the reduction, and the gradients would move by ~2e-7.
-As it is, every impl at EP = 1 gives bit-identical gradients to the phase 5
+As it is, every impl at EP = 1 gives bit-identical gradients to the [phase 5](#phase-5--the-all-to-all-token-dispatcher)
 commit.
 
 ### In each impl
@@ -882,16 +942,16 @@ The bucket summary at startup now shows the split. At TP = 2, EP = 2:
 ```
 
 The TP sum of `sequence_parallel`-tagged gradients (LayerNorms and, since
-phase 4, the router) is unchanged and still runs after the DP reduce. Expert
+[phase 4](#phase-4--router-under-sequence-parallelism), the router) is unchanged and still runs after the DP reduce. Expert
 gradients never need it: the experts' TP communication is the dispatcher's
-(phase 3).
+([phase 3](#phase-3--experts-and-rng)).
 
 ### Not yet
 
 Two more things have to change before a real run at EP > 1. The gradient-norm
 clipping is still per rank, and ranks holding different experts would clip by
-different factors (phase 7). The startup check still expects every parameter
-to be identical across DP, which experts are not (phase 8).
+different factors ([phase 7](#phase-7--global-gradient-norm-and-clipping)). The startup check still expects every parameter
+to be identical across DP, which experts are not ([phase 8](#phase-8--verification-checkpointing-and-logging)).
 
 ### Checking it yourself
 
@@ -905,7 +965,7 @@ Both are built from the same seed and each DP rank trains on the same
 micro-batch in both. After the sync, every gradient must equal the
 reference's: a dense parameter by name, an expert by its slice of the
 reference's experts. This one comparison covers the dispatcher's backward
-(phase 5), the router's TP sum (phase 4) and the EDP sum and DP division
+([phase 5](#phase-5--the-all-to-all-token-dispatcher)), the router's TP sum ([phase 4](#phase-4--router-under-sequence-parallelism)) and the EDP sum and DP division
 (this phase). Both expert implementations run, in fp32 with TF32 off.
 
 ```bash
@@ -928,7 +988,7 @@ PASS
 
 It passes on 4 GPUs at TP×EP = 1×2, 2×2, 1×4, 2×1, 4×1 and 1×1, with the
 largest error 1.3e-6. Two mutants:
-* expert gradients reduced over DP instead of EDP (the phase 5 behaviour):
+* expert gradients reduced over DP instead of EDP (the [phase 5](#phase-5--the-all-to-all-token-dispatcher) behaviour):
   all 48 checks fail, by 140% to 970%;
 * expert gradients divided by EDP instead of DP, in `serial` only: exactly the
   `serial` checks fail, by 100%, i.e. the gradients are EP = 2 times too large.
@@ -953,7 +1013,7 @@ chapter 6's, bit for bit.
 
 ### Counting every gradient exactly once
 
-After the sync (phase 6), the copies of each gradient are:
+After the sync ([phase 6](#phase-6--gradient-sync)), the copies of each gradient are:
 
 | Gradient | Identical across | One copy in each |
 |---|---|---|
@@ -1056,7 +1116,7 @@ Four mutants are each caught:
 * the row-parallel bias left untagged (the bug above): 0.28% off.
 
 Not covered here: PP. Its stages only change which ranks the two all-reduces
-span, and phase 9 runs pipeline + EP end to end.
+span, and [phase 9](#phase-9--end-to-end-runs) runs pipeline + EP end to end.
 
 ## Phase 8 — Verification, checkpointing and logging
 
@@ -1081,7 +1141,7 @@ group's first rank's copy and compares bit for bit:
 | anything not tagged `tensor_model_parallel` (the replicas) | TP |
 
 At EP = 1 the experts are checked with the dense part, across DP, as they are
-synced with it. The replica check across TP uses the tags from phase 7.
+synced with it. The replica check across TP uses the tags from [phase 7](#phase-7--global-gradient-norm-and-clipping).
 
 #### Every parameter, module by module
 
@@ -1107,15 +1167,15 @@ may also be in `replicas`.
 The tables below go top to bottom through an MoE model in the main EP
 configuration: TP > 1 with SP, EP > 1, the all-to-all dispatcher. The
 *Backward* column says how each parameter's local gradient is formed, and
-whether it also needs a sum over TP. That TP sum (phase 4 / chapter 6) is for
+whether it also needs a sum over TP. That TP sum ([phase 4](#phase-4--router-under-sequence-parallelism) / chapter 6) is for
 `parameters_for_sequence_parallel_allreduce()`: every
 `SequenceParallelLayerNorm`, and anything tagged `sequence_parallel`.
 
 Two steps apply to every row after backward and are not repeated:
-* **DP sync (phase 6):** dense gradients are summed over DP, ÷ DP. Expert
+* **DP sync ([phase 6](#phase-6--gradient-sync)):** dense gradients are summed over DP, ÷ DP. Expert
   gradients are summed over EDP, ÷ DP; the all-to-all already brought in the
   tokens of every EP rank, so the sum covers every micro-batch exactly once.
-* **Gradient norm (phase 7):** TP shards count on every TP rank, replicas on TP
+* **Gradient norm ([phase 7](#phase-7--global-gradient-norm-and-clipping)):** TP shards count on every TP rank, replicas on TP
   rank 0 only. The dense squared norm is summed over TP × PP, the expert one
   over TP × EP × PP.
 
@@ -1282,7 +1342,7 @@ PASS
 
 It passes on 4 GPUs at TP×EP = 1×2, 2×2 and 1×4. The reassembled shards match
 EP = 1 within 4.8e-7: two SGD steps on gradients that agree to about 1e-6
-(phase 6).
+([phase 6](#phase-6--gradient-sync)).
 
 Seven mutants are each caught:
 * experts checked across DP: the final check fails on a correct run;
@@ -1290,14 +1350,14 @@ Seven mutants are each caught:
 * the verdict kept local: the ranks that found nothing don't raise;
 * only DP rank 0 writes (chapter 6's rule): EP rank 1's experts are missing;
 * no `_ep` suffix: both EP ranks write the same file;
-* the expert norm summed over TP × PP (phase 7's bug): the final check
+* the expert norm summed over TP × PP ([phase 7](#phase-7--global-gradient-norm-and-clipping)'s bug): the final check
   fails, because the EP ranks clipped by different factors, and the
   embedding differs between EP shards;
-* expert gradients synced over DP (phase 6's bug): the final check fails,
+* expert gradients synced over DP ([phase 6](#phase-6--gradient-sync)'s bug): the final check fails,
   and the reassembly is 19% off EP = 1.
 
 Not covered here: PP. Its stages only add a `_pp{p}` index and a smaller
-parameter list per check. Phase 9 runs pipeline + EP end to end.
+parameter list per check. [Phase 9](#phase-9--end-to-end-runs) runs pipeline + EP end to end.
 
 ## Phase 9 — End-to-end runs
 
@@ -1320,9 +1380,9 @@ layout and compares the loss curves. No code changed.
   should drift like that, and no more.
 * **Compared:** all-to-all at EP = 1, 2 and 4, with sequential and grouped
   experts, TP + SP + EP, and PP + EP. Every curve stays at the noise floor,
-  the aux loss included. The phase 8 consistency check passes at the end of
+  the aux loss included. The [phase 8](#phase-8--verification-checkpointing-and-logging) consistency check passes at the end of
   every run.
-* **Mutants.** Phase 6's two gradient-sync bugs were rerun end to end:
+* **Mutants.** [Phase 6](#phase-6--gradient-sync)'s two gradient-sync bugs were rerun end to end:
   expert gradients summed over DP, and divided by EDP instead of DP. Both
   show up clearly above the noise floor.
 * **Throughput and memory** were measured in bf16 with grouped GEMM.
@@ -1333,7 +1393,7 @@ layout and compares the loss curves. No code changed.
   check, since every copy stays identical, just wrong. Both also train to
   nearly the same final loss. They only stand out against a tight reference
   in the first steps. Dividing by EDP doubles the expert gradients, which
-  Adam mostly normalizes away. That is why phases 5–7 test gradients directly.
+  Adam mostly normalizes away. That is why [phases 5–7](#phase-5--the-all-to-all-token-dispatcher) test gradients directly.
 * **The pipeline loop straddles epochs.** When a DP rank's shard holds an odd
   number of micro-batches, a step takes the last micro-batch of one epoch and
   the first of the next. The single-stage loop starts each epoch on a step
@@ -1345,14 +1405,305 @@ layout and compares the loss curves. No code changed.
   MoE layer adds a count exchange, a host sync and two all-to-alls, and on one
   node that costs more than the expert GEMMs it splits. The all-to-all
   dispatcher at EP = 1, with no communication, is as fast as all-gather. EP
-  pays off when the experts are what doesn't fit. Phase 10 removes the host
+  pays off when the experts are what doesn't fit. [Phase 10](#phase-10--drop-and-pad-and-cuda-graphs) removes the host
   sync.
 
 ## Phase 10 — Drop-and-pad and CUDA graphs
 
-Will be implemented and updated. Scope: a fixed per-expert capacity so every
-split size is static, which removes the per-layer host sync and lets the whole
-step be captured as a CUDA graph again.
+The dropless all-to-all dispatcher can't be captured in a CUDA graph. Its
+split sizes depend on the routing, and every MoE layer copies them to the host
+([phase 5](#phase-5--the-all-to-all-token-dispatcher)). `--cuda-graph` therefore refused TP or EP > 1 with it. Megatron's
+answer is **drop-and-pad**, which is what this phase adds. It is the same three
+flags, under the same names:
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--moe-expert-capacity-factor F` | each expert takes at most `capacity` of a rank's tokens; the rest are dropped | off (dropless) |
+| `--moe-pad-expert-input-to-capacity` | and exactly `capacity`: underfull experts are padded with probability-0 rows | off |
+| `--moe-token-drop-policy` | which tokens an over-capacity expert keeps: the most probable (`probs`) or the earliest (`position`) | `probs` |
+
+Both need the all-to-all dispatcher. The all-gather dispatcher sizes its
+permutation as `T · k`, and EP = 1 can use the all-to-all one too.
+
+### Capacity, dropping and padding
+
+An expert's **capacity** is the most tokens it takes from **one rank's**
+tokens, not from the whole batch:
+
+```
+capacity = ceil(T · k / E · F), capped at T
+```
+
+* `T` is this rank's token count. Under SP, it is the rank's sequence shard.
+* `k` is the top-k, the number of experts each token is routed to.
+* `E` is the number of experts.
+* `F` is `--moe-expert-capacity-factor`.
+
+The router hands out `T · k` slots in total. Divided by `E`, that is each
+expert's **fair share**, if routing were perfectly balanced. `F` scales that
+share: 1.0 is exactly the fair share, 1.5 gives 50% headroom, 0.5 gives half.
+The cap at `T` is there because a token can go to an expert only once.
+
+**Example.** A rank holds `T = 128` tokens, with `k = 2` and `E = 8`. The
+router hands out 256 slots, so the fair share is 32 per expert:
+
+| `F` | capacity |
+|---|---|
+| 0.5 | 16 |
+| 1.0 | 32 |
+| 1.5 | 48 |
+| 4.0 (= `E / k`) | 128: every token, so nothing is ever dropped |
+
+At `F = 1.0` (capacity 32), suppose this rank's router splits unevenly:
+
+| Expert | Tokens routed | Kept | Dropped | Padding rows (with padding) |
+|---|---|---|---|---|
+| E0 | 40 | 32 | 8 | 0 |
+| E1 | 25 | 25 | 0 | 7 |
+| E2 | 32 | 32 | 0 | 0 |
+| … | … | … | … | … |
+
+* **Over capacity (E0).** The expert keeps 32 tokens and drops 8. With
+  `--moe-token-drop-policy probs` it keeps the 32 the router gave it with the
+  highest probability; with `position`, the earliest 32.
+* **Under capacity (E1).** Without padding, the expert simply processes 25
+  rows. With `--moe-pad-expert-input-to-capacity` it is topped up to exactly
+  32 with 7 tokens that didn't choose it. Their probability is 0, so they add
+  nothing to the output or the gradients.
+* **A dropped token** loses only that expert's contribution. With top-2 it
+  usually still has its other expert. A token dropped by both of its experts
+  leaves the MoE layer as 0, so only the residual carries it.
+
+Capacity is applied **per rank**, so no rank needs to know what the others
+routed. With padding, every rank sends exactly `capacity` rows to each
+expert. Each expert therefore receives exactly `TP × EP × capacity` rows:
+at TP = 1, EP = 2 and capacity 32, that is 64 rows every step. Every shape and
+split size becomes a constant, and that is what makes the layer capturable.
+
+The router applies all this after the top-k (`apply_router_token_dropping`
+in [`model/moe/moe_utils.py`](model/moe/moe_utils.py), as in Megatron's
+router). Each expert's column of the routing map keeps its `capacity` best
+tokens. With padding, the map becomes exactly that capacity mask.
+
+The aux loss is computed from the logits, before dropping, as in Megatron.
+
+Two details differ from Megatron:
+* **Capacity is capped at T.** A token can go to an expert only once.
+  Megatron caps it in the router but not in the dispatcher, so with a large
+  factor the two disagree about the row count.
+* **Ties are broken by a stable sort** where Megatron uses `topk`. The
+  padding candidates all tie at 0, so the padding becomes the earliest
+  unselected tokens: reproducible, and the same on every run.
+
+What the factor costs on the test layer below (8 experts, top-2, a sharpened
+router), per rank:
+
+| Tokens per rank | Factor | Capacity | Routed slots dropped | Padding rows |
+|---|---|---|---|---|
+| 64 (TP 2) | 0.5 | 8 | 64 of 128 | 0 |
+| 128 (TP 1) | 1.0 | 32 | 10–20 of 256 | as many as dropped |
+| 128 (TP 1) | 1.5 | 48 | 0 | 128 |
+
+At factor 1.0 the experts hold exactly `T · k` rows between them, so every
+dropped slot is matched by one padding row somewhere else.
+
+### The dispatcher with every size constant
+
+With padding, every rank sends exactly `capacity` rows to each expert, so the
+dispatcher ([`model/moe/token_dispatcher.py`](model/moe/token_dispatcher.py),
+`_dispatch_padded`) can work out every size from the shapes alone. Here is
+the difference on one small layout.
+
+**The setup.** TP = 1, EP = 2 and 4 experts: rank 0 holds E0 and E1, and
+rank 1 holds E2 and E3. Each rank has `T = 8` tokens and top-2, so 16 routed
+slots. With `F = 1`, capacity = 16 / 4 = 4. This step the router splits the
+tokens unevenly:
+
+| Routed to | E0 | E1 | E2 | E3 | total |
+|---|---|---|---|---|---|
+| from rank 0 | 6 | 2 | 5 | 3 | 16 |
+| from rank 1 | 5 | 5 | 3 | 3 | 16 |
+
+Follow rank 0 through dispatch.
+
+**Dropless: every size comes from the routing.**
+1. **Count all-gather.** Rank 0 knows what it routed, but not that rank 1
+   sends it 5 + 5 = 10 rows. The ranks all-gather their per-expert counts,
+   the table above, over TP × EP.
+2. **Host sync.** NCCL takes split sizes as Python ints, so the table is
+   copied from the GPU to the host (`.tolist()`). The CPU waits for the GPU.
+3. **Permutation 1.** Rank 0's 16 slots are sorted by expert: E0 6 rows, E1 2,
+   E2 5, E3 3. The total, `T · k = 16`, is known in advance, but the per-expert
+   sizes aren't.
+4. **All-to-all over EP.** Rank 0 sends 6 + 2 = 8 rows to itself and 5 + 3 = 8
+   to rank 1, and receives 8 from itself and 10 from rank 1, 18 rows in all.
+   The split lists `[8, 8]` and `[8, 10]` change every step.
+5. **Permutation 2.** The 18 rows arrive grouped by source rank:
+   `[r0→E0: 6 | r0→E1: 2 | r1→E0: 5 | r1→E1: 5]`. The experts want them grouped
+   by expert: `[E0: 6 + 5 | E1: 2 + 5]`. `_sort_chunks` splits at
+   `[6, 2, 5, 5]` and reorders, and those sizes come from the host table too.
+6. **`tokens_per_expert`** = `[11, 7]`, read from the table.
+
+**Drop-and-pad: every size is a constant.** The router has already made each
+expert's count exactly 4 per rank. On rank 0, E0 keeps 4 of its 6 and drops 2;
+E1 keeps its 2 and gets 2 padding rows; E2 drops 1; E3 gets 1 padding row.
+1. **No count all-gather.** Every rank already knows every other rank sends
+   exactly 4 rows per expert.
+2. **No host sync.** Every size is `capacity` times a group size, all Python
+   ints computed from shapes.
+3. **Permutation 1** (`permute_padded`) gives 4 experts × 4 = 16 rows:
+   `[E0: 4 | E1: 4 | E2: 4 | E3: 4]`.
+4. **All-to-all over EP.** Rank 0 sends 8 and receives 8 from each rank, every
+   step. Equal splits, so no split lists are needed at all.
+5. **Permutation 2.** The rows arrive as `[r0→E0: 4 | r0→E1: 4 | r1→E0: 4 | r1→E1: 4]`.
+   Viewed as `[2 sources, 2 local experts, 4, H]` and transposed to
+   `[2 local experts, 2 sources, 4, H]`, they become `[E0: 4 + 4 | E1: 4 + 4]`.
+   It's a fixed reshape, the same every step.
+6. **`tokens_per_expert`** = `[8, 8]`, which is `tp · ep · capacity` = 1 · 2 · 4,
+   known before anything runs.
+
+With TP > 1 there is one more exchange between steps 4 and 5: an all-gather
+over TP, so both halves of each expert see every row. Dropless, it needs each
+TP rank's row count, again from the host table. Drop-and-pad, every TP rank
+holds the same count, so it is an equal all-gather. Every count above is
+multiplied by `tp`.
+
+In short:
+
+| Step | Dropless | Drop-and-pad |
+|---|---|---|
+| exchange the per-expert counts over TP × EP | every layer | not needed |
+| copy the sizes to the host | every layer | not needed |
+| permutation 1 | flat sort, `T · k` rows, per-expert sizes vary | per-expert sort, `E · capacity` rows (`permute_padded`) |
+| all-to-all over EP, all-gather over TP | split sizes change every step | equal splits, always |
+| permutation 2 | split by data-dependent sizes, reorder (`_sort_chunks`) | fixed reshape `[tp·ep, E_local, cap] → [E_local, tp·ep, cap]` |
+| rows per local expert (`tokens_per_expert`) | read from the counts | `tp · ep · capacity`, a constant |
+
+The padding rows are real rows. They go through the all-to-all and the
+experts, and are multiplied by their probability, 0, before `fc2`. With no
+`fc2` bias on this path ([phase 3](#phase-3--experts-and-rng)) their output, and the gradient they send
+back, is exactly 0. They also keep the grouped GEMM's input *compact*: the
+`offs[-1]` caveat from [Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels) (rows past the last offset are left unwritten)
+does not arise, because every row is counted.
+
+Dropping *without* padding is also supported, as in Megatron, but it is not
+static. The row count after permutation 1 is no longer `T · k`, so the counts
+are read on the host *before* that permutation, even at TP = EP = 1.
+
+### `--cuda-graph`
+
+`_check_cuda_graph_args` in [`train/train.py`](train/train.py) now asks for:
+* grouped GEMM, because the sequential loop copies `tokens_per_expert` to the
+  host;
+* and, for the MoE dispatcher, either:
+  * the all-gather dispatcher with compiled routing (chapter 6), or
+  * the all-to-all dispatcher with drop-and-pad.
+
+Compiled routing is no longer required on the all-to-all path. Its eager
+router and permutations never sync, and it can't be compiled at TP > 1
+anyway ([phase 4](#phase-4--router-under-sequence-parallelism)). Dropless all-to-all at TP or EP > 1, and dropping without
+padding, are refused with a message naming the flags to add.
+
+### Checking it yourself
+
+[`tools/check_drop_and_pad.py`](tools/check_drop_and_pad.py) checks on
+every rank:
+* **The router's masks** match a Python loop over experts. That covers 2 token
+  counts, 4 factors, both policies, with and without padding.
+* **Padding changes nothing.** Drop-and-pad equals drop-only: the output, the
+  aux loss, the input gradient and every router and expert gradient.
+* **EP changes nothing.** Drop-and-pad at EP = N equals drop-and-pad at
+  EP = 1, with the expert gradients summed over the EP group as in [phase 5](#phase-5--the-all-to-all-token-dispatcher).
+  Each rank drops from its own tokens, so the same tokens are dropped.
+* **No drops is dropless.** With `F = E / k` the capacity is all `T`
+  tokens, and drop-and-pad equals the dropless layer.
+* **At TP = EP = 1**, drop-only equals a per-token reference built from the
+  router's output and the experts' weights.
+* **No host sync.** bf16 forward and backward run under
+  `torch.cuda.set_sync_debug_mode("error")`. The dropless layer is run too,
+  and must trip it, so the check is known to work.
+* **The graph follows the routing.** Forward and backward are captured once
+  and replayed on 3 new batches. Output and every gradient equal eager on
+  those batches. Only the shapes are baked in.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m tools.check_drop_and_pad \
+    --tensor-model-parallel-size 1 --expert-model-parallel-size 2
+```
+
+```
+world=4 tp=1 ep=2 capacity_factor=1.0 dp=4 edp=2
+
+rank 1 [ok] router masks match the per-expert reference (2 sizes x 4 factors x 2 policies x pad/no pad)
+rank 1 [ok] drop-only layer equals the per-token reference (TP = EP = 1)  (rel err 2.0e-07)
+rank 1        sequential capacity 32 per expert of 128 tokens: 10/256 routed slots dropped, 10 padding rows
+rank 1 [ok] sequential drop-and-pad equals drop-only  (max rel err 1.2e-07 in E4 dfc1.bias)
+rank 1 [ok] sequential drop-and-pad at EP = 2 equals EP = 1  (max rel err 3.3e-07 in E6 dfc1.weight)
+rank 1 [ok] sequential capacity = all tokens: drop-and-pad equals dropless  (max rel err 3.3e-07 in E6 dfc2.weight)
+...
+rank 1 [ok] grouped    bf16 drop-and-pad forward + backward never syncs with the host
+rank 1 [ok] grouped    bf16 dropless does sync (the check can fail)  (called a synchronizing CUDA operation)
+rank 1 [ok] grouped    bf16 CUDA graph replayed on 3 new batches equals eager  (max rel err 0.0e+00 in output)
+...
+
+PASS
+```
+
+It passes on 4 GPUs at TP×EP = 1×2, 2×2, 1×4, 2×1, 4×1 and 1×1, and at
+factors 0.5 and 1.5. The fp32 comparisons agree within 5.1e-7. The graph is
+bit-identical to eager. [Phase 5](#phase-5--the-all-to-all-token-dispatcher)'s `check_moe_layer` still passes, so the
+dropless path is unchanged.
+
+Six mutants are each caught:
+* permutation 2 reshaped in the wrong order: the EP = 1 comparison is off by
+  230%;
+* padding rows given probability 1: drop-and-pad no longer equals drop-only;
+* the TP reduce-scatter skipped: the shapes no longer match;
+* a `.item()` in the padded dispatch: the capture fails;
+* the drop policy ignoring the probabilities: the router-mask check;
+* the router not dropping, so the dispatcher truncates by position: drop-and-pad
+  no longer equals drop-only.
+
+### End to end
+
+`train.train` on wikitext-2: 4 layers, d_model 512, 8 experts, top-2, bf16,
+grouped GEMM, `--grad-sync-impl coalesced --fused-optimizer`, dropout 0,
+100 steps, 4 GPUs. Throughput is the mean of the last 80 steps:
+
+| Layout | Mode | Loss at step 100 | tok/s |
+|---|---|---|---|
+| TP 2 + SP, EP 2 | dropless, eager | 7.0074 | 158k |
+| | drop-and-pad F = 1, eager | 7.0276 | 169k |
+| | drop-and-pad F = 1, `--cuda-graph` | 7.0276 | **365k** |
+| TP 1, EP 4 | dropless, eager | 6.8794 | 378k |
+| | drop-and-pad F = 1, eager | 6.8950 | 403k |
+| | drop-and-pad F = 1, `--cuda-graph` | 6.8950 | **675k** |
+| | drop-and-pad, `--cuda-graph --moe-compile-routing` | 6.8925 | **712k** |
+
+* **The graph changes nothing numerically.** Every logged loss and aux value
+  of the graphed run equals the eager run's, digit for digit, in both
+  layouts. The [phase 8](#phase-8--verification-checkpointing-and-logging) final consistency check passes in every run.
+* **Most of the speed-up is the graph, not the padding.** Drop-and-pad alone,
+  eager, gains about 7% over dropless: the host sync is gone, but the
+  launches remain. Capturing the step is what doubles throughput at TP 2,
+  EP 2. On this small model the step is launch-bound, as it was in
+  [Optimization 5](optimization5-CudaGraphs.md).
+* **Dropping costs a little.** At F = 1, the loss at step 100 is 0.02 higher
+  than dropless in both layouts. Peak memory is about the same: drop-and-pad
+  is 1–4% lower.
+
+```bash
+torchrun --standalone --nproc-per-node 4 -m train.train \
+    --tensor-model-parallel-size 2 --sequence-parallel --expert-model-parallel-size 2 \
+    --moe-token-dispatcher-type alltoall --num-moe-experts 8 --moe-router-topk 2 \
+    --num-layers 4 --d-model 512 --num-heads 8 --d-ff 1024 --dropout 0.0 \
+    --num-steps 100 --batch-size 8 --seq-len 256 --moe-grouped-gemm \
+    --grad-sync-impl coalesced --fused-optimizer \
+    --moe-expert-capacity-factor 1.0 --moe-pad-expert-input-to-capacity --cuda-graph
+```
+
+Not covered: PP. `--cuda-graph` still needs PP = 1, because the pipeline
+schedule is not captured.
 
 ---
 
@@ -2018,11 +2369,11 @@ which is the point.
 ## Where this led
 
 Chapter 6 added sequence parallelism (the all-gather dispatcher, Parts 1–5) and
-grouped GEMM (Part 6). Expert parallelism, the third feature on its roadmap,
+grouped GEMM ([Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels)). Expert parallelism, the third feature on its roadmap,
 is this chapter: see [the phases](#the-phases) at the top. The `offs[-1]`
-masking caveat in Part 6 comes back in
-[phase 10](#phase-10--drop-and-pad-and-cuda-graphs), where capacity padding
-appears.
+masking caveat in [Part 6](#part-6--grouped-gemm-the-expert-loop-becomes-two-kernels) was expected to come back with capacity padding; in
+[phase 10](#phase-10--drop-and-pad-and-cuda-graphs) the padding rows are
+counted rows with probability 0, so it doesn't.
 
 Reference implementation: [Megatron-LM](https://github.com/NVIDIA/Megatron-LM)
 (`megatron/core/transformer/moe/{moe_layer,token_dispatcher,experts}.py`),

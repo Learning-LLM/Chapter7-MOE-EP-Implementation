@@ -25,7 +25,12 @@ os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
 
 import torch
 
-from model.config import MOE_TOKEN_DISPATCHER_TYPES, SEGMENT_SUM_BACKENDS, TransformerConfig
+from model.config import (
+    MOE_TOKEN_DISPATCHER_TYPES,
+    MOE_TOKEN_DROP_POLICIES,
+    SEGMENT_SUM_BACKENDS,
+    TransformerConfig,
+)
 from model.nvtx import set_nvtx_enabled
 from model.random import model_parallel_manual_seed
 from model.transformer import Transformer
@@ -124,6 +129,28 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=2,
         help="Experts each token is routed to.",
+    )
+    parser.add_argument(
+        "--moe-expert-capacity-factor",
+        type=float,
+        default=None,
+        help="Drop tokens: each expert takes at most "
+        "ceil(tokens * topk / experts * factor) of a rank's tokens. Omit for "
+        "dropless. Needs --moe-token-dispatcher-type alltoall.",
+    )
+    parser.add_argument(
+        "--moe-pad-expert-input-to-capacity",
+        action="store_true",
+        help="Also pad every expert to exactly its capacity with probability-0 "
+        "rows, so every split size is a constant: no host sync, and "
+        "--cuda-graph works with expert and tensor parallelism.",
+    )
+    parser.add_argument(
+        "--moe-token-drop-policy",
+        choices=MOE_TOKEN_DROP_POLICIES,
+        default="probs",
+        help="Which of an over-capacity expert's tokens to keep: the most "
+        "probable ('probs') or the earliest ('position').",
     )
     parser.add_argument(
         "--moe-ffn-hidden-size",
@@ -239,8 +266,9 @@ def parse_args() -> argparse.Namespace:
         help="Capture forward + loss + backward as one CUDA graph and replay it "
         "every step (gradient sync and the optimizer stay eager). Needs static "
         "shapes and no host syncs inside the step: pp=1, dropout 0, bf16, a grad "
-        "sync that does not fire from backward hooks, and for MoE both "
-        "--moe-grouped-gemm and --moe-compile-routing.",
+        "sync that does not fire from backward hooks, and for MoE "
+        "--moe-grouped-gemm plus --moe-compile-routing (all-gather dispatcher) "
+        "or, with TP or EP > 1, drop-and-pad (all-to-all dispatcher).",
     )
     parser.add_argument(
         "--cuda-graph-warmup-steps",
@@ -303,21 +331,32 @@ def _check_cuda_graph_args(args: argparse.Namespace) -> None:
             "hooks during backward; a replay would not run the hooks "
             "(use serial, coalesced, bucketed or bucketed-views)"
         )
-    if args.num_moe_experts is not None and not (
-        args.moe_grouped_gemm and args.moe_compile_routing
+    if args.num_moe_experts is not None and not args.moe_grouped_gemm:
+        problems.append(
+            "the sequential expert loop copies tokens_per_expert to the host "
+            "(needs --moe-grouped-gemm)"
+        )
+    if (
+        args.num_moe_experts is not None
+        and args.moe_token_dispatcher_type == "allgather"
+        and not args.moe_compile_routing
     ):
         problems.append(
-            "the MoE layer has data-dependent shapes and host syncs (masked_select, "
-            "tokens_per_expert.tolist()) unless both --moe-grouped-gemm and "
-            "--moe-compile-routing are set"
+            "the eager all-gather dispatcher's unpermute has a data-dependent shape "
+            "(masked_select) (needs --moe-compile-routing)"
         )
-    if args.moe_token_dispatcher_type == "alltoall" and (
-        args.expert_model_parallel_size > 1 or args.tensor_model_parallel_size > 1
-    ):
-        problems.append(
-            "the dropless all-to-all dispatcher copies its split sizes to the host "
-            "in every MoE layer, which a capture cannot contain"
-        )
+    if args.moe_token_dispatcher_type == "alltoall" and not args.moe_pad_expert_input_to_capacity:
+        if args.moe_expert_capacity_factor is not None:
+            problems.append(
+                "dropping without padding leaves a data-dependent row count, read on "
+                "the host in every MoE layer (add --moe-pad-expert-input-to-capacity)"
+            )
+        elif args.expert_model_parallel_size > 1 or args.tensor_model_parallel_size > 1:
+            problems.append(
+                "the dropless all-to-all dispatcher copies its split sizes to the host "
+                "in every MoE layer, which a capture cannot contain (use drop-and-pad: "
+                "--moe-expert-capacity-factor with --moe-pad-expert-input-to-capacity)"
+            )
     if args.cuda_graph_warmup_steps < 1:
         problems.append("--cuda-graph-warmup-steps must be at least 1")
     if problems:
@@ -448,6 +487,9 @@ def main() -> None:
             moe_grouped_gemm=args.moe_grouped_gemm,
             moe_segment_sum_backend=args.moe_segment_sum_backend,
             moe_compile_routing=args.moe_compile_routing,
+            moe_expert_capacity_factor=args.moe_expert_capacity_factor,
+            moe_pad_expert_input_to_capacity=args.moe_pad_expert_input_to_capacity,
+            moe_token_drop_policy=args.moe_token_drop_policy,
         )
         if is_main_process() and args.num_moe_experts is not None:
             print(
@@ -463,7 +505,14 @@ def main() -> None:
                     if args.moe_grouped_gemm
                     else ""
                 )
-                + (", compiled routing" if args.moe_compile_routing else ""),
+                + (", compiled routing" if args.moe_compile_routing else "")
+                + (
+                    f", capacity_factor={args.moe_expert_capacity_factor} "
+                    f"({'drop-and-pad' if args.moe_pad_expert_input_to_capacity else 'drop'}, "
+                    f"policy={args.moe_token_drop_policy})"
+                    if args.moe_expert_capacity_factor is not None
+                    else ", dropless"
+                ),
                 flush=True,
             )
         if is_main_process() and config.vocab_size != dataset.vocab_size:

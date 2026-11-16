@@ -11,6 +11,8 @@ experts, and unpermuted entirely on the local rank. The pieces are:
   outputs back, weighted by the router probabilities.
 * ``switch_load_balancing_loss_func`` / ``z_loss_func`` — the auxiliary losses
   that keep the router from collapsing onto a few experts.
+* ``get_capacity`` / ``apply_router_token_dropping`` / ``permute_padded`` —
+  token dropping, and drop-and-pad's fixed ``capacity`` rows per expert.
 * ``MoEAuxLossAutoScaler`` — the trick that lets the aux loss train the router
   *without* being added to the scalar training loss (see below).
 
@@ -19,6 +21,8 @@ Adapted (and heavily trimmed) from
 """
 
 from __future__ import annotations
+
+import math
 
 import torch
 
@@ -89,6 +93,40 @@ def topk_routing_with_score_function(
     routing_probs = torch.zeros_like(logits).scatter(1, top_indices, probs)
     routing_map = torch.zeros_like(logits, dtype=torch.int).scatter(1, top_indices, 1).bool()
     return routing_probs, routing_map
+
+
+def get_capacity(num_tokens: int, topk: int, num_experts: int, capacity_factor: float) -> int:
+    """Rows each expert takes from one rank's ``num_tokens`` tokens (Megatron's).
+
+    ``ceil(num_tokens * topk / num_experts * capacity_factor)``, capped at
+    ``num_tokens``: a token can go to an expert only once. (Megatron applies
+    the same cap in the router but not in its dispatcher.)
+    """
+    capacity = math.ceil(num_tokens * topk / num_experts * capacity_factor)
+    return min(capacity, num_tokens)
+
+
+def apply_router_token_dropping(
+    probs: torch.Tensor,
+    routing_map: torch.Tensor,
+    capacity: int,
+    drop_policy: str,
+    pad_to_capacity: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep at most ``capacity`` tokens per expert (Megatron's).
+
+    Each column (expert) of the ``(num_tokens, num_experts)`` map keeps the
+    tokens with the highest ``probs`` (``"probs"``) or the earliest ones
+    (``"position"``). With ``pad_to_capacity`` the map is that mask exactly, so
+    an expert routed fewer than ``capacity`` tokens is filled with unselected
+    tokens, whose ``probs`` are 0. Megatron uses ``topk``; a stable sort makes
+    the fill (all ties) the earliest unselected tokens, so it is reproducible.
+    """
+    key = probs if drop_policy == "probs" else routing_map.to(probs.dtype)
+    kept = torch.argsort(key, dim=0, descending=True, stable=True)[:capacity]
+    capacity_mask = torch.zeros_like(probs).scatter(0, kept, 1.0).bool()
+    final_map = capacity_mask if pad_to_capacity else routing_map & capacity_mask
+    return probs * final_map, final_map
 
 
 def compute_aux_loss_scores(
@@ -276,9 +314,14 @@ def route(
     use_pre_softmax: bool,
     aux_loss_coeff: float,
     z_loss_coeff: float,
+    capacity: int | None = None,
+    drop_policy: str = "probs",
+    pad_to_capacity: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Gate, top-k and both load-balancing losses as one side-effect-free graph.
 
+    With a ``capacity``, tokens are dropped (and padded) after the top-k, as in
+    :func:`apply_router_token_dropping`; the losses see the routing before it.
     Pass a coefficient of 0 to skip that loss (e.g. in eval). Returns
     ``(probs, routing_map, side_loss, aux_loss_unscaled)``: ``side_loss`` is the
     sum of the enabled losses, to be attached to ``probs`` with
@@ -291,6 +334,10 @@ def route(
     probs, routing_map = topk_routing_with_score_function(
         logits, topk, use_pre_softmax=use_pre_softmax, score_function=score_function
     )
+    if capacity is not None:
+        probs, routing_map = apply_router_token_dropping(
+            probs, routing_map, capacity, drop_policy, pad_to_capacity
+        )
 
     side_loss = None
     aux_loss_unscaled = None
@@ -350,6 +397,26 @@ def permute_indexed(
     return permuted_tokens, permuted_probs, sorted_indices, tokens_per_expert
 
 
+def permute_padded(
+    tokens: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor, capacity: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Drop-and-pad's permutation 1: exactly ``capacity`` rows per expert.
+
+    Megatron's ``permute(..., drop_and_pad=True)``. The map has ``capacity``
+    tokens in every column, so a per-expert sort replaces the flat one and
+    every shape is a constant: ``(num_experts * capacity, hidden)`` rows,
+    expert-major. Returns ``(permuted_tokens, permuted_probs, sorted_indices)``.
+    """
+    num_experts = routing_map.shape[1]
+    token_ids = torch.argsort(
+        routing_map.T.int(), dim=1, descending=True, stable=True
+    )[:, :capacity]
+    expert_ids = torch.arange(num_experts, device=routing_map.device).unsqueeze(1)
+    permuted_probs = probs[token_ids, expert_ids].reshape(-1)
+    sorted_indices = token_ids.reshape(-1)
+    return tokens.index_select(0, sorted_indices), permuted_probs, sorted_indices
+
+
 def unpermute_indexed(
     permuted_tokens: torch.Tensor,
     permuted_probs: torch.Tensor | None,
@@ -374,4 +441,5 @@ compiled_route = torch.compile(route, fullgraph=True)
 compiled_pack_routing = torch.compile(pack_routing, fullgraph=True)
 compiled_unpack_routing = torch.compile(unpack_routing, fullgraph=True)
 compiled_permute_indexed = torch.compile(permute_indexed, fullgraph=True)
+compiled_permute_padded = torch.compile(permute_padded, fullgraph=True)
 compiled_unpermute_indexed = torch.compile(unpermute_indexed, fullgraph=True)

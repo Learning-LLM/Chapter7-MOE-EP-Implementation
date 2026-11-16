@@ -20,9 +20,11 @@ Everything below follows from "the pointers are frozen":
 * **Static shapes and control flow.** Python runs once, at capture. A shape
   derived from the data, a ``.item()``, or a branch on a GPU value would either
   fail to capture (a sync is illegal mid-capture) or be baked in forever. The
-  MoE layer qualifies only with grouped GEMM and compiled routing, because that
-  is the configuration where every shape is ``num_tokens * topk`` regardless of
-  routing and the per-expert counts stay on the device.
+  MoE layer qualifies only with grouped GEMM, which keeps the per-expert counts
+  on the device, and a dispatcher whose shapes do not depend on the routing:
+  the all-gather one with compiled routing (``num_tokens * topk`` rows), or
+  the all-to-all one with drop-and-pad (``capacity`` rows per expert, which
+  also fixes every split size of its collectives).
 * **State read by kernels must be updated in place.** The aux-loss scale that
   :class:`~model.moe.moe_utils.MoEAuxLossAutoScaler` multiplies by in backward
   is one such tensor: the trainer allocates it once and never replaces it.
